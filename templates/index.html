@@ -1,0 +1,350 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Demo E-commerce| Online Marketplace</title>
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+
+<body data-page="home">
+
+<header class="site-header">
+    <div class="header-main">
+
+        <a href="/" class="brand">
+            Demo E-Commerce<span>.</span>
+        </a>
+
+        <form class="search-form" id="search-form">
+            <select id="search-category">
+                <option value="">All Categories</option>
+                <option>Electronics</option>
+                <option>Fashion</option>
+                <option>Clothing</option>
+                <option>Food</option>
+                <option>Home &amp; Living</option>
+            </select>
+
+            <input
+                type="search"
+                id="search-input"
+                placeholder="Search products..."
+            >
+
+            <button type="submit">⌕</button>
+        </form>
+
+        <nav class="header-actions">
+            <a href="templates/recommendations.html">
+                <small>Discover</small>
+                <strong>For You</strong>
+            </a>
+
+            <a href="#popular">
+                <small>Explore</small>
+                <strong>Popular</strong>
+            </a>
+
+            <button class="cart-indicator" id="cart-indicator">
+                Cart <b id="cart-count">0</b>
+            </button>
+        </nav>
+
+    </div>
+
+    
+<nav class="category-nav">
+    <a href="/templates/index.html">All Products</a>
+
+    <a href="/templates/index.html?category=Electronics">Electronics</a>
+
+    <a href="/templates/index.html?category=Fashion">Fashion</a>
+
+    <a href="/templates/index.html?category=Clothing">Clothing</a>
+
+    <a href="/templates/index.html?category=Food">Food</a>
+
+    <a href="/templates/index.html?category=Home%20%26%20Living">Home &amp; Living</a>
+</nav>
+
+</header>
+
+
+<main class="page-shell">
+
+    <!-- HERO SECTION -->
+    <section class="hero">
+
+        <div class="hero-copy">
+
+            <p class="eyebrow">
+                THE Demo E-commmerce MARKETPLACE
+            </p>
+
+            <h1>
+                Find products that fit your world.
+            </h1>
+
+            <p>
+                Explore products from different categories
+                and discover products selected around your interests.
+            </p>
+
+            <a href="#catalog" class="button button-light">
+                Explore Products
+            </a>
+
+        </div>
+
+        <div class="hero-side">
+            <span class="hero-mark">Y</span>
+
+            <p>
+                Discover<br>
+                <strong>something useful.</strong>
+            </p>
+        </div>
+
+    </section>
+
+
+    <!-- PERSONALIZED RECOMMENDATIONS -->
+    <section class="section-block" id="personalized-section">
+
+        <div class="section-heading">
+
+            <div>
+                <p class="eyebrow">BASED ON YOUR ACTIVITY</p>
+
+                <h2>Recommended for You</h2>
+
+                <p class="section-subtitle">
+                    Products selected using your interactions with Demo E-commerce.
+                </p>
+            </div>
+
+            <a href="recommendations.html" class="text-link">
+                View All Recommendations →
+            </a>
+
+        </div>
+
+        <div
+            class="product-grid"
+            id="personalized-products"
+            aria-live="polite"
+        >
+            <div class="loading-state">
+                Loading your recommendations...
+            </div>
+        </div>
+
+        <p class="section-note" id="personalized-note"></p>
+
+    </section>
+
+
+    <!-- POPULAR PRODUCTS -->
+    <section class="section-block" id="popular">
+
+        <div class="section-heading">
+
+            <div>
+                <p class="eyebrow">MARKETPLACE DISCOVERY</p>
+
+                <h2>Popular Products</h2>
+
+                <p class="section-subtitle">
+                    Discover products from our marketplace.
+                </p>
+            </div>
+
+        </div>
+
+        <div
+            class="product-grid"
+            id="popular-products"
+        >
+            <div class="loading-state">
+                Loading popular products...
+            </div>
+        </div>
+
+    </section>
+
+
+    <!-- CATEGORIES -->
+    <section class="category-strip">
+
+        <div class="section-heading">
+            <div>
+                <p class="eyebrow">BROWSE THE MARKETPLACE</p>
+                <h2>Shop by Category</h2>
+            </div>
+        </div>
+
+        
+<div class="category-tiles">
+
+    <a href="/templates/index.html?category=Electronics#catalog">
+        <span>01</span>
+        <strong>Electronics</strong>
+        <small>Devices and accessories</small>
+    </a>
+
+    <a href="/templates/index.html?category=Fashion#catalog">
+        <span>02</span>
+        <strong>Fashion</strong>
+        <small>Style and accessories</small>
+    </a>
+
+    <a href="/templates/index.html?category=Clothing#catalog">
+        <span>03</span>
+        <strong>Clothing</strong>
+        <small>Everyday essentials</small>
+    </a>
+
+    <a href="/templates/index.html?category=Food#catalog">
+        <span>04</span>
+        <strong>Food</strong>
+        <small>Food products</small>
+    </a>
+
+    <a href="/templates/index.html?category=Home%20%26%20Living#catalog">
+        <span>05</span>
+        <strong>Home &amp; Living</strong>
+        <small>Products for your home</small>
+    </a>
+
+</div>
+
+
+    </section>
+
+
+    <!-- PRODUCT CATALOGUE -->
+    <section class="section-block" id="catalog">
+
+        <div class="section-heading catalog-heading">
+
+            <div>
+                <p class="eyebrow">THE PRODUCT CATALOGUE</p>
+
+                <h2>Explore All Products</h2>
+
+                <p class="section-subtitle" id="catalog-description">
+                    Explore products from the Demo-E-Commerce catalogue.
+                </p>
+            </div>
+
+            <label class="sort-control">
+                Sort by
+
+                <select id="sort-select">
+                    <option value="relevance">Recommended Order</option>
+                    <option value="price-low">Price: Low to High</option>
+                    <option value="price-high">Price: High to Low</option>
+                    <option value="rating">Customer Rating</option>
+                    <option value="sales">Most Sales</option>
+                </select>
+            </label>
+
+        </div>
+
+
+        <div class="catalog-layout">
+
+            <aside class="filter-panel">
+
+                <h3>Categories</h3>
+
+                <div id="category-filters" class="filter-list">
+
+                    <button class="filter-option active" data-category="">
+                        All Products
+                    </button>
+
+                    <button class="filter-option" data-category="Electronics">
+                        Electronics
+                    </button>
+
+                    <button class="filter-option" data-category="Fashion">
+                        Fashion
+                    </button>
+
+                    <button class="filter-option" data-category="Clothing">
+                        Clothing
+                    </button>
+
+                    <button class="filter-option" data-category="Food">
+                        Food
+                    </button>
+
+                    <button class="filter-option" data-category="Home & Living">
+                        Home &amp; Living
+                    </button>
+
+                </div>
+
+            </aside>
+
+
+            <div class="catalog-results">
+
+                <div class="catalog-status" id="catalog-status">
+                    Loading products...
+                </div>
+
+                <div
+                    class="product-grid"
+                    id="all-products"
+                ></div>
+
+                <div class="load-more-wrap">
+
+                    <button
+                        class="button button-outline"
+                        id="load-more"
+                        type="button"
+                        hidden
+                    >
+                        Load More Products
+                    </button>
+
+                </div>
+
+            </div>
+
+        </div>
+
+    </section>
+
+</main>
+
+
+<footer class="site-footer">
+
+    <a href="/" class="brand brand-footer">
+        Demo E-Commerce<span>.</span>
+    </a>
+
+    <p>
+        A smarter marketplace experience powered by relevant product discovery.
+    </p>
+
+    <small>
+        © 2026 Demo E-Commerce Marketplace
+    </small>
+
+</footer>
+
+
+<div class="toast" id="toast" role="status"></div>
+
+<script src="/static/main.js" defer></script>
+
+</body>
+</html>
+

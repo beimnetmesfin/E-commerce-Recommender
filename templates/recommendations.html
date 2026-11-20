@@ -1,0 +1,328 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+
+    <meta charset="UTF-8">
+
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+    <title>Recommendations for You | Demo E-Commerce</title>
+
+    <link rel="stylesheet" href="/static/style.css">
+
+</head>
+
+<body data-page="recommendations">
+
+
+<header class="site-header">
+
+    <div class="header-main">
+
+        <a href="/" class="brand">
+            Demo E-Commerce<span>.</span>
+        </a>
+
+
+        <form class="search-form" id="search-form">
+
+            <select id="search-category">
+
+                <option value="">All Categories</option>
+
+                <option>Electronics</option>
+
+                <option>Fashion</option>
+
+                <option>Clothing</option>
+
+                <option>Food</option>
+
+                <option>Home &amp; Living</option>
+
+            </select>
+
+
+            <input
+                type="search"
+                id="search-input"
+                placeholder="Search products..."
+            >
+
+
+            <button type="submit">
+                ⌕
+            </button>
+
+        </form>
+
+
+        <nav class="header-actions">
+
+            <a href="/">
+                <small>Back to</small>
+                <strong>Marketplace</strong>
+            </a>
+
+        </nav>
+
+    </div>
+
+
+    <nav class="category-nav">
+
+        <a href="/">All Products</a>
+
+        <a href="/?category=Electronics">Electronics</a>
+
+        <a href="/?category=Fashion">Fashion</a>
+
+        <a href="/?category=Clothing">Clothing</a>
+
+        <a href="/?category=Food">Food</a>
+
+        <a href="/?category=Home%20%26%20Living">Home &amp; Living</a>
+
+    </nav>
+
+</header>
+
+
+<main class="page-shell">
+
+
+    <!-- RECOMMENDATION INTRO -->
+    <section class="recommendation-hero">
+
+        <p class="eyebrow">
+            YOUR Demo E-Commerce EXPERIENCE
+        </p>
+
+
+        <h1>
+            Recommendations chosen around your interests.
+        </h1>
+
+
+        <p>
+            As you view, like, and add products to your cart,
+            Ye-buna can use those interactions to build a more
+            relevant recommendation profile.
+        </p>
+
+
+        <div class="recommendation-meta">
+
+            <span class="algorithm-chip">
+                Personalized Recommendation Engine
+            </span>
+
+            <span id="user-label" class="muted-label">
+                Customer Session
+            </span>
+
+        </div>
+
+    </section>
+
+
+
+    <!-- USER ACTIVITY -->
+    <section class="section-block">
+
+        <div class="section-heading">
+
+            <div>
+
+                <p class="eyebrow">
+                    YOUR BEHAVIOR SIGNALS
+                </p>
+
+                <h2>
+                    Your Recent Activity
+                </h2>
+
+                <p class="section-subtitle">
+                    Activity is displayed using information provided by the backend.
+                </p>
+
+            </div>
+
+        </div>
+
+
+        <div class="activity-summary">
+
+
+            <div class="activity-stat">
+
+                <strong id="views-count">—</strong>
+
+                <span>Product Views</span>
+
+            </div>
+
+
+            <div class="activity-stat">
+
+                <strong id="likes-count">—</strong>
+
+                <span>Likes</span>
+
+            </div>
+
+
+            <div class="activity-stat">
+
+                <strong id="cart-count">—</strong>
+
+                <span>Add to Cart</span>
+
+            </div>
+
+
+            <div class="activity-stat">
+
+                <strong id="purchases-count">—</strong>
+
+                <span>Purchases</span>
+
+            </div>
+
+
+        </div>
+
+    </section>
+
+
+
+    <!-- PERSONALIZED PRODUCTS -->
+    <section class="section-block">
+
+
+        <div class="section-heading">
+
+            <div>
+
+                <p class="eyebrow">
+                    SITUATION A · PERSONALIZATION
+                </p>
+
+                <h2>
+                    Recommended for You
+                </h2>
+
+                <p class="section-subtitle">
+                    Products returned by your personalized recommendation engine.
+                </p>
+
+            </div>
+
+
+            <span class="algorithm-chip">
+                User Profile + Ranking
+            </span>
+
+        </div>
+
+
+
+        <div
+            class="product-grid"
+            id="personalized-products"
+            aria-live="polite"
+        >
+
+            <div class="loading-state">
+                Loading personalized recommendations...
+            </div>
+
+        </div>
+
+
+        <p class="section-note" id="personalized-note"></p>
+
+
+    </section>
+
+
+
+    <!-- POPULAR PRODUCTS / COLD START -->
+    <section class="section-block">
+
+
+        <div class="section-heading">
+
+            <div>
+
+                <p class="eyebrow">
+                    MARKETPLACE DISCOVERY
+                </p>
+
+
+                <h2>
+                    Popular Products
+                </h2>
+
+
+                <p class="section-subtitle">
+                    A catalogue-based fallback for new customers
+                    without interaction history.
+                </p>
+
+            </div>
+
+        </div>
+
+
+
+        <div
+            class="product-grid"
+            id="popular-products"
+            aria-live="polite"
+        >
+
+            <div class="loading-state">
+                Loading popular products...
+            </div>
+
+        </div>
+
+
+    </section>
+
+
+</main>
+
+
+
+<footer class="site-footer">
+
+    <a href="/" class="brand brand-footer">
+        Ye-buna<span>.</span>
+    </a>
+
+
+    <p>
+        Personalized discovery improves as useful customer
+        signals become available.
+    </p>
+
+
+    <small>
+        © 2026 Demo E-Commerce Marketplace
+    </small>
+
+</footer>
+
+
+
+<div class="toast" id="toast" role="status"></div>
+
+
+<script src="/static/main.js" defer></script>
+
+
+</body>
+</html>

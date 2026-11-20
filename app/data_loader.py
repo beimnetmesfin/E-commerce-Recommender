@@ -2,9 +2,9 @@ import pandas as pd
 from pathlib import Path
 #from app.config import products_file,user_events_file
 class DataLoader:
-    def __init__(self,products_path:Path,user_events_path:Path):
+    def __init__(self,products_path:Path,user_events_path:Path|None=None):
         self.products_path=Path(products_path)
-        self.user_events_path=Path(user_events_path)
+        self.user_events_path=(Path(user_events_path) if user_events_path is not None else None)
 
     def _read_csv(self,path:Path)->pd.DataFrame:
         if not path.exists():
@@ -85,6 +85,8 @@ class DataLoader:
         return df
     
     def load_user_events(self,clean:bool=True)->pd.DataFrame:
+        if self.user_events_path is None:
+            raise ValueError("The user events path is not configred")
         df=self._read_csv(self.user_events_path)
         required_columns=[
             "user_id",

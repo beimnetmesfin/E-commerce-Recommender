@@ -1,0 +1,196 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+    <title>Product | Demo E-Commerce</title>
+
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+
+<body data-page="product">
+
+<header class="site-header">
+
+    <div class="header-main">
+
+        <a href="/" class="brand">
+            Ye-buna<span>.</span>
+        </a>
+
+        <form class="search-form" id="search-form">
+
+            <select id="search-category">
+                <option value="">All Categories</option>
+                <option>Electronics</option>
+                <option>Fashion</option>
+                <option>Clothing</option>
+                <option>Food</option>
+                <option>Home &amp; Living</option>
+            </select>
+
+            <input
+                type="search"
+                id="search-input"
+                placeholder="Search products..."
+            >
+
+            <button type="submit">⌕</button>
+
+        </form>
+
+        <nav class="header-actions">
+
+            <a href="/recommendations.html">
+                <small>Discover</small>
+                <strong>For You</strong>
+            </a>
+
+            <a href="/">
+                <small>Back to</small>
+                <strong>Marketplace</strong>
+            </a>
+
+        </nav>
+
+    </div>
+
+
+    <nav class="category-nav">
+
+        <a href="/">All Products</a>
+        <a href="/?category=Electronics">Electronics</a>
+        <a href="/?category=Fashion">Fashion</a>
+        <a href="/?category=Clothing">Clothing</a>
+        <a href="/?category=Food">Food</a>
+        <a href="/?category=Home%20%26%20Living">Home &amp; Living</a>
+
+    </nav>
+
+</header>
+
+
+<main class="page-shell">
+
+    <!-- BREADCRUMBS -->
+    <div class="breadcrumbs">
+
+        <a href="/">Home</a>
+
+        <span>/</span>
+
+        <span id="breadcrumb-category">Product</span>
+
+        <span>/</span>
+
+        <strong id="breadcrumb-title">Loading...</strong>
+
+    </div>
+
+
+    <!-- PRODUCT DETAILS -->
+    <section
+        class="product-detail-panel"
+        id="product-detail"
+    >
+
+        <div class="loading-state">
+            Loading product details...
+        </div>
+
+    </section>
+
+
+    <!-- SIMILAR PRODUCTS -->
+    <section class="section-block recommendation-block">
+
+        <div class="section-heading">
+
+            <div>
+
+                <p class="eyebrow">
+                    CONTENT-BASED RETRIEVAL
+                </p>
+
+                <h2>
+                    Similar Products
+                </h2>
+
+                <p class="section-subtitle">
+                    Related products based on the product currently being viewed.
+                </p>
+
+            </div>
+
+            <span class="algorithm-chip">
+                Embeddings + FAISS
+            </span>
+
+        </div>
+
+
+        <div
+            class="product-grid"
+            id="similar-products"
+            aria-live="polite"
+        >
+
+            <div class="loading-state">
+                Finding similar products...
+            </div>
+
+        </div>
+
+    </section>
+
+
+    <!-- MORE PRODUCTS -->
+    <section class="section-block">
+
+        <div class="section-heading">
+
+            <div>
+
+                <p class="eyebrow">KEEP EXPLORING</p>
+
+                <h2>More From the Marketplace</h2>
+
+            </div>
+
+        </div>
+
+        <div
+            class="product-grid"
+            id="related-popular"
+        ></div>
+
+    </section>
+
+</main>
+
+
+<footer class="site-footer">
+
+    <a href="/" class="brand brand-footer">
+        Ye-buna<span>.</span>
+    </a>
+
+    <p>
+        Relevant discovery for every product journey.
+    </p>
+
+    <small>
+        © 2026 Demo E-Commerce Marketplace
+    </small>
+
+</footer>
+
+
+<div class="toast" id="toast" role="status"></div>
+
+<script src="/static/main.js" defer></script>
+
+</body>
+</html>
