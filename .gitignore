@@ -26,3 +26,6 @@ data/*.csv
 models/*.npy
 models/*.index
 
+# Local databases and backups
+api/*.db
+api/*.db-*

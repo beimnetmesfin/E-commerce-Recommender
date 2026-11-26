@@ -1653,3 +1653,5 @@ document.addEventListener(
     "DOMContentLoaded",
     init
 );
+
+console.count('YE-BUNA PAGE INITIALIZED');
