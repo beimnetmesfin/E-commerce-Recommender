@@ -29,3 +29,8 @@ models/*.index
 # Local databases and backups
 api/*.db
 api/*.db-*
+# Python build and test artifacts
+*.egg-info/
+.pytest_cache/
+build/
+dist/

@@ -1,0 +1,294 @@
+
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from bamo.main import app
+from bamo.database.base import Base
+from bamo.database.session import get_db
+from bamo.database.models.tenant import Tenant
+from bamo.database.models.api_key import APIKey
+from bamo.authentication.api_keys import create_api_key
+from bamo.core.security import hash_api_key
+
+
+@pytest.fixture
+def db_session():
+    """Create an isolated in-memory SQLite database."""
+
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+
+    Base.metadata.create_all(bind=engine)
+
+    TestingSessionLocal = sessionmaker(
+        bind=engine,
+        autoflush=False,
+        expire_on_commit=False,
+    )
+
+    with TestingSessionLocal() as session:
+        yield session
+
+    Base.metadata.drop_all(bind=engine)
+    engine.dispose()
+
+
+@pytest.fixture
+def client(db_session):
+    """Create a FastAPI client using the test database."""
+
+    def override_get_db():
+        yield db_session
+
+    app.dependency_overrides[get_db] = override_get_db
+
+    with TestClient(app) as test_client:
+        yield test_client
+
+    app.dependency_overrides.clear()
+
+
+@pytest.fixture
+def tenant_api_key(db_session):
+    """Create a test tenant and its API key."""
+
+    tenant = Tenant(
+        name="Test Store",
+        slug="test-store",
+    )
+
+    db_session.add(tenant)
+    db_session.flush()
+
+    api_key_record, raw_api_key = create_api_key(
+        tenant_id=tenant.id,
+        name="Test API Key",
+    )
+
+    db_session.add(api_key_record)
+    db_session.commit()
+
+    return tenant, raw_api_key
+
+
+@pytest.fixture
+def two_tenants_api_keys(db_session):
+    """Create two independent tenants with separate API keys."""
+
+    tenant_a = Tenant(
+        name="Ethiopian Electronics Store",
+        slug="electronics-store",
+    )
+
+    tenant_b = Tenant(
+        name="Ethiopian Fashion Store",
+        slug="fashion-store",
+    )
+
+    db_session.add_all([tenant_a, tenant_b])
+    db_session.flush()
+
+    api_key_a, raw_key_a = create_api_key(
+        tenant_id=tenant_a.id,
+        name="Electronics API Key",
+    )
+
+    api_key_b, raw_key_b = create_api_key(
+        tenant_id=tenant_b.id,
+        name="Fashion API Key",
+    )
+
+    db_session.add_all([api_key_a, api_key_b])
+    db_session.commit()
+
+    return tenant_a, raw_key_a, tenant_b, raw_key_b
+
+
+def test_valid_api_key_returns_tenant(
+    client,
+    tenant_api_key,
+):
+    tenant, raw_api_key = tenant_api_key
+
+    response = client.get(
+        "/api/v1/auth/me",
+        headers={"X-API-Key": raw_api_key},
+    )
+
+    assert response.status_code == 200
+
+    data = response.json()
+
+    assert data["tenant_id"] == str(tenant.id)
+    assert data["tenant_name"] == "Test Store"
+    assert data["tenant_slug"] == "test-store"
+    assert data["is_active"] is True
+
+
+def test_missing_api_key_returns_401(client):
+    response = client.get("/api/v1/auth/me")
+
+    assert response.status_code == 401
+    assert response.json()["detail"] == "API key is required."
+
+
+def test_invalid_api_key_returns_401(client):
+    response = client.get(
+        "/api/v1/auth/me",
+        headers={"X-API-Key": "invalid-api-key"},
+    )
+
+    assert response.status_code == 401
+    assert response.json()["detail"] == (
+        "Invalid or inactive API key."
+    )
+
+
+def test_expired_api_key_returns_401(
+    client,
+    db_session,
+    tenant_api_key,
+):
+    _, raw_api_key = tenant_api_key
+
+    api_key_record = db_session.scalar(
+        select(APIKey).where(
+            APIKey.key_hash == hash_api_key(raw_api_key)
+        )
+    )
+
+    api_key_record.expires_at = (
+        datetime.now(timezone.utc) - timedelta(days=1)
+    )
+
+    db_session.commit()
+
+    response = client.get(
+        "/api/v1/auth/me",
+        headers={"X-API-Key": raw_api_key},
+    )
+
+    assert response.status_code == 401
+    assert response.json()["detail"] == (
+        "Invalid or inactive API key."
+    )
+
+
+def test_revoked_api_key_returns_401(
+    client,
+    db_session,
+    tenant_api_key,
+):
+    _, raw_api_key = tenant_api_key
+
+    api_key_record = db_session.scalar(
+        select(APIKey).where(
+            APIKey.key_hash == hash_api_key(raw_api_key)
+        )
+    )
+
+    api_key_record.is_active = False
+    db_session.commit()
+
+    response = client.get(
+        "/api/v1/auth/me",
+        headers={"X-API-Key": raw_api_key},
+    )
+
+    assert response.status_code == 401
+    assert response.json()["detail"] == (
+        "Invalid or inactive API key."
+    )
+
+
+def test_inactive_tenant_returns_401(
+    client,
+    db_session,
+    tenant_api_key,
+):
+    tenant, raw_api_key = tenant_api_key
+
+    tenant.is_active = False
+    db_session.commit()
+
+    response = client.get(
+        "/api/v1/auth/me",
+        headers={"X-API-Key": raw_api_key},
+    )
+
+    assert response.status_code == 401
+    assert response.json()["detail"] == (
+        "Invalid or inactive API key."
+    )
+
+
+def test_valid_api_key_updates_last_used_at(
+    client,
+    db_session,
+    tenant_api_key,
+):
+    _, raw_api_key = tenant_api_key
+
+    api_key_record = db_session.scalar(
+        select(APIKey).where(
+            APIKey.key_hash == hash_api_key(raw_api_key)
+        )
+    )
+
+    assert api_key_record.last_used_at is None
+
+    response = client.get(
+        "/api/v1/auth/me",
+        headers={"X-API-Key": raw_api_key},
+    )
+
+    assert response.status_code == 200
+
+    db_session.refresh(api_key_record)
+
+    assert api_key_record.last_used_at is not None
+
+
+def test_each_api_key_identifies_its_own_tenant(
+    client,
+    two_tenants_api_keys,
+):
+    tenant_a, raw_key_a, tenant_b, raw_key_b = (
+        two_tenants_api_keys
+    )
+
+    response_a = client.get(
+        "/api/v1/auth/me",
+        headers={"X-API-Key": raw_key_a},
+    )
+
+    response_b = client.get(
+        "/api/v1/auth/me",
+        headers={"X-API-Key": raw_key_b},
+    )
+
+    assert response_a.status_code == 200
+    assert response_b.status_code == 200
+
+    data_a = response_a.json()
+    data_b = response_b.json()
+
+    # Tenant A's key must identify Tenant A.
+    assert data_a["tenant_id"] == str(tenant_a.id)
+    assert data_a["tenant_slug"] == "electronics-store"
+
+    # Tenant B's key must identify Tenant B.
+    assert data_b["tenant_id"] == str(tenant_b.id)
+    assert data_b["tenant_slug"] == "fashion-store"
+
+    # The two tenants must remain distinct.
+    assert data_a["tenant_id"] != data_b["tenant_id"]
