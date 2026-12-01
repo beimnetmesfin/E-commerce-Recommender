@@ -1,9 +1,10 @@
 
 from decimal import Decimal
+from uuid import UUID
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -12,6 +13,7 @@ from bamo.database.base import Base
 from bamo.database.session import get_db
 from bamo.database.models.tenant import Tenant
 from bamo.database.models.product import Product
+from bamo.database.models.event import Event
 from bamo.authentication.api_keys import create_api_key
 
 
@@ -394,6 +396,61 @@ def test_update_product_returns_200(
     assert Decimal(response.json()["price"]) == Decimal("250.00")
 
 
+def test_deactivate_product_preserves_historical_events(
+    client,
+    db_session,
+    two_tenants_api_keys,
+):
+    tenant_a, raw_key_a, _, _ = two_tenants_api_keys
+
+    # Create a product.
+    created = client.post(
+        "/api/v1/products/",
+        headers={"X-API-Key": raw_key_a},
+        json=product_payload(),
+    )
+
+    assert created.status_code == 201
+
+    product_id = UUID(created.json()["id"])
+
+    # Record a historical event for the product.
+    event = Event(
+        tenant_id=tenant_a.id,
+        product_id=product_id,
+        event_type="purchase",
+    )
+
+    db_session.add(event)
+    db_session.commit()
+
+    event_id = event.id
+
+    # Deactivate the product instead of deleting it.
+    response = client.patch(
+        f"/api/v1/products/{product_id}",
+        headers={"X-API-Key": raw_key_a},
+        json={"is_active": False},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["id"] == str(product_id)
+    assert response.json()["is_active"] is False
+
+    # Confirm the product still exists and is inactive.
+    stored_product = db_session.get(Product, product_id)
+
+    assert stored_product is not None
+    assert stored_product.is_active is False
+
+    # Confirm its historical event still exists.
+    stored_event = db_session.get(Event, event_id)
+
+    assert stored_event is not None
+    assert stored_event.product_id == product_id
+    assert stored_event.tenant_id == tenant_a.id
+
+
 def test_tenant_cannot_update_another_tenants_product(
     client,
     two_tenants_api_keys,
@@ -465,6 +522,53 @@ def test_delete_product_returns_204(
 
     assert response.status_code == 204
     assert response.content == b""
+
+
+def test_delete_product_with_recorded_events_returns_409(
+    client,
+    db_session,
+    two_tenants_api_keys,
+):
+    tenant_a, raw_key_a, _, _ = two_tenants_api_keys
+
+    # Create a product.
+    created = client.post(
+        "/api/v1/products/",
+        headers={"X-API-Key": raw_key_a},
+        json=product_payload(),
+    )
+
+    assert created.status_code == 201
+
+    product_id = UUID(created.json()["id"])
+
+    # Record an event for this product.
+    event = Event(
+        tenant_id=tenant_a.id,
+        product_id=product_id,
+        event_type="view",
+    )
+
+    db_session.add(event)
+    db_session.commit()
+
+    # Attempt to delete the product.
+    response = client.delete(
+        f"/api/v1/products/{product_id}",
+        headers={"X-API-Key": raw_key_a},
+    )
+
+    assert response.status_code == 409
+    assert "recorded events" in response.json()["detail"]
+
+    # Confirm the product still exists.
+    get_response = client.get(
+        f"/api/v1/products/{product_id}",
+        headers={"X-API-Key": raw_key_a},
+    )
+
+    assert get_response.status_code == 200
+    assert get_response.json()["id"] == str(product_id)
 
 
 def test_tenant_cannot_delete_another_tenants_product(

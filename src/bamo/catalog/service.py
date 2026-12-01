@@ -13,6 +13,7 @@ from bamo.catalog.repository import (
     update_product as repository_update_product,
     delete_product as repository_delete_product,
     count_products as repository_count_products,
+    product_has_events,
 )
 from bamo.database.models.product import Product
 
@@ -23,6 +24,10 @@ class ProductAlreadyExistsError(Exception):
 
 class ProductNotFoundError(Exception):
     """Raised when a product does not exist for the tenant."""
+
+
+class ProductHasEventsError(Exception):
+    """Raised when a product with recorded events cannot be deleted."""
 
 
 def create_product(
@@ -153,7 +158,26 @@ def delete_product(
     tenant_id: UUID,
     product_id: UUID,
 ) -> None:
-    """Delete a tenant-owned product."""
+    """Delete a product only when it has no recorded events."""
+
+    product = get_product_by_id(
+        db=db,
+        tenant_id=tenant_id,
+        product_id=product_id,
+    )
+
+    if product is None:
+        raise ProductNotFoundError("Product not found.")
+
+    if product_has_events(
+        db=db,
+        tenant_id=tenant_id,
+        product_id=product_id,
+    ):
+        raise ProductHasEventsError(
+            "This product has recorded events and cannot be deleted. "
+            "Deactivate it instead."
+        )
 
     try:
         deleted = repository_delete_product(
@@ -166,6 +190,23 @@ def delete_product(
             raise ProductNotFoundError("Product not found.")
 
         db.commit()
+
+    except IntegrityError as exc:
+        db.rollback()
+
+        # The database RESTRICT constraint protects against a concurrent
+        # event being recorded after the initial application-level check.
+        if product_has_events(
+            db=db,
+            tenant_id=tenant_id,
+            product_id=product_id,
+        ):
+            raise ProductHasEventsError(
+                "This product has recorded events and cannot be deleted. "
+                "Deactivate it instead."
+            ) from exc
+
+        raise
 
     except Exception:
         db.rollback()

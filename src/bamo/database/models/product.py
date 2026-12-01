@@ -1,3 +1,4 @@
+
 from datetime import datetime
 from decimal import Decimal
 from uuid import UUID, uuid4
@@ -27,6 +28,11 @@ class Product(Base):
         UniqueConstraint(
             "tenant_id",
             "external_id",
+        ),
+        UniqueConstraint(
+            "tenant_id",
+            "id",
+            name="uq_products_tenant_id_id",
         ),
         CheckConstraint(
             "price >= 0",

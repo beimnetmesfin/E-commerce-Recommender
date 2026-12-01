@@ -5,6 +5,7 @@ from uuid import UUID
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from bamo.database.models.event import Event
 from bamo.database.models.product import Product
 
 
@@ -88,6 +89,25 @@ def get_product_by_external_id(
     )
 
     return db.scalar(statement)
+
+
+def product_has_events(
+    db: Session,
+    tenant_id: UUID,
+    product_id: UUID,
+) -> bool:
+    """Check whether a tenant's product has recorded events."""
+
+    statement = (
+        select(Event.id)
+        .where(
+            Event.tenant_id == tenant_id,
+            Event.product_id == product_id,
+        )
+        .limit(1)
+    )
+
+    return db.scalar(statement) is not None
 
 
 def list_products(

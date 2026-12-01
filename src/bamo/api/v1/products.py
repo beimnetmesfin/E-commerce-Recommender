@@ -31,6 +31,7 @@ from bamo.catalog.service import (
     count_products,
     ProductAlreadyExistsError,
     ProductNotFoundError,
+    ProductHasEventsError,
 )
 
 
@@ -161,7 +162,7 @@ def delete_product_endpoint(
     db: Session = Depends(get_db),
     tenant: Tenant = Depends(get_current_tenant),
 ):
-    """Delete a product belonging to the authenticated tenant."""
+    """Delete a product only when it has no recorded events."""
 
     try:
         delete_product(
@@ -174,6 +175,15 @@ def delete_product_endpoint(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Product not found.",
+        )
+
+    except ProductHasEventsError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "This product has recorded events and cannot be deleted. "
+                "Deactivate it instead."
+            ),
         )
 
     return Response(status_code=status.HTTP_204_NO_CONTENT)
