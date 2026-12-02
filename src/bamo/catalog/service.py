@@ -15,6 +15,7 @@ from bamo.catalog.repository import (
     count_products as repository_count_products,
     product_has_events,
 )
+from bamo.database.models.index_sync_job import IndexSyncJob
 from bamo.database.models.product import Product
 
 
@@ -30,12 +31,32 @@ class ProductHasEventsError(Exception):
     """Raised when a product with recorded events cannot be deleted."""
 
 
+def _enqueue_index_sync(
+    db: Session,
+    tenant_id: UUID,
+    product_id: UUID,
+) -> None:
+    """
+    Add a product synchronization job to the current transaction.
+
+    The job intentionally stores no product foreign key so that
+    deletion jobs survive product deletion.
+    """
+
+    job = IndexSyncJob(
+        tenant_id=tenant_id,
+        product_id=product_id,
+    )
+
+    db.add(job)
+
+
 def create_product(
     db: Session,
     tenant_id: UUID,
     product_data: dict[str, Any],
 ) -> Product:
-    """Create a product for a tenant."""
+    """Create a product and enqueue its index synchronization."""
 
     external_id = product_data["external_id"]
 
@@ -55,6 +76,12 @@ def create_product(
             db=db,
             tenant_id=tenant_id,
             product_data=product_data,
+        )
+
+        _enqueue_index_sync(
+            db=db,
+            tenant_id=tenant_id,
+            product_id=product.id,
         )
 
         db.commit()
@@ -127,7 +154,7 @@ def update_product(
     product_id: UUID,
     update_data: dict[str, Any],
 ) -> Product:
-    """Update a tenant-owned product."""
+    """Update a product and enqueue its index synchronization."""
 
     if not update_data:
         raise ValueError("At least one update field is required.")
@@ -142,6 +169,12 @@ def update_product(
 
         if product is None:
             raise ProductNotFoundError("Product not found.")
+
+        _enqueue_index_sync(
+            db=db,
+            tenant_id=tenant_id,
+            product_id=product.id,
+        )
 
         db.commit()
         db.refresh(product)
@@ -158,7 +191,7 @@ def delete_product(
     tenant_id: UUID,
     product_id: UUID,
 ) -> None:
-    """Delete a product only when it has no recorded events."""
+    """Delete a product and enqueue its index removal."""
 
     product = get_product_by_id(
         db=db,
@@ -188,6 +221,13 @@ def delete_product(
 
         if not deleted:
             raise ProductNotFoundError("Product not found.")
+
+        # This job has no product foreign key, so it survives deletion.
+        _enqueue_index_sync(
+            db=db,
+            tenant_id=tenant_id,
+            product_id=product_id,
+        )
 
         db.commit()
 
