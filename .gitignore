@@ -1,34 +1,38 @@
-#python
+
+# Python
 __pycache__/
 *.py[cod]
 *.pyo
 
-#virtual enviroment
+# Virtual environments
 .venv/
-venv
-env
+venv/
+env/
 
-#Jupyter
+# Jupyter
 .ipynb_checkpoints/
 
-#Enviroments variables
+# Environment variables
 .env
 
-#IDE
+# IDE
 .vscode/
-#Logs
+
+# Logs
 *.log
 
-#Local data
+# Local data
 data/*.csv
 
-#Generated ML artifacts
+# Generated ML artifacts
 models/*.npy
 models/*.index
+models/tenant_indexes/
 
 # Local databases and backups
 api/*.db
 api/*.db-*
+
 # Python build and test artifacts
 *.egg-info/
 .pytest_cache/

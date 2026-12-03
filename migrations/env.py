@@ -10,20 +10,16 @@ from bamo.database.base import Base
 from bamo.database.models import Tenant, APIKey
 
 
-# Load environment variables from .env.
-load_dotenv(override=True)
+# Load .env without overwriting environment variables supplied by the shell.
+load_dotenv(override=False)
 
-# Alembic configuration.
 config = context.config
 
-# Configure logging.
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-# Importing the models registers them with Base.metadata.
 target_metadata = Base.metadata
 
-# Load the PostgreSQL connection URL.
 database_url = os.getenv("DATABASE_URL")
 
 if not database_url:
@@ -31,8 +27,6 @@ if not database_url:
         "DATABASE_URL environment variable is not configured."
     )
 
-# Pass the URL to Alembic.
-# Escape percent signs for ConfigParser interpolation.
 config.set_main_option(
     "sqlalchemy.url",
     database_url.replace("%", "%%"),
@@ -40,8 +34,6 @@ config.set_main_option(
 
 
 def run_migrations_offline() -> None:
-    """Run migrations without creating a database connection."""
-
     url = config.get_main_option("sqlalchemy.url")
 
     context.configure(
@@ -57,8 +49,6 @@ def run_migrations_offline() -> None:
 
 
 def run_migrations_online() -> None:
-    """Run migrations using a live database connection."""
-
     connectable = engine_from_config(
         config.get_section(config.config_ini_section, {}),
         prefix="sqlalchemy.",

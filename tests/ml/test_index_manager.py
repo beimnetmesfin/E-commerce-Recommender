@@ -42,6 +42,10 @@ def embeddings():
     )
 
 
+# ---------------------------------------------------------
+# ADD PRODUCTS
+# ---------------------------------------------------------
+
 def test_add_products(manager, tenant_a, products, embeddings):
     manager.add_products(tenant_a, products, embeddings)
 
@@ -160,6 +164,243 @@ def test_search_unknown_tenant_raises_error(
         )
 
 
+# ---------------------------------------------------------
+# UPSERT PRODUCTS
+# ---------------------------------------------------------
+
+def test_upsert_inserts_new_product(
+    manager, tenant_a
+):
+    product_id = uuid4()
+
+    manager.upsert_products(
+        tenant_a,
+        [product_id],
+        np.array([[1.0, 0.0, 0.0]], dtype=np.float32),
+    )
+
+    results = manager.search(
+        tenant_a,
+        np.array([1.0, 0.0, 0.0]),
+        k=1,
+    )
+
+    assert results[0][0][0] == product_id
+    assert results[0][0][1] == pytest.approx(1.0)
+
+
+def test_upsert_replaces_existing_product_embedding(
+    manager, tenant_a
+):
+    product_id = uuid4()
+
+    manager.add_products(
+        tenant_a,
+        [product_id],
+        np.array([[1.0, 0.0, 0.0]], dtype=np.float32),
+    )
+
+    manager.upsert_products(
+        tenant_a,
+        [product_id],
+        np.array([[0.0, 1.0, 0.0]], dtype=np.float32),
+    )
+
+    # The updated embedding should match the new direction.
+    new_results = manager.search(
+        tenant_a,
+        np.array([0.0, 1.0, 0.0]),
+        k=1,
+    )
+
+    assert new_results[0][0][0] == product_id
+    assert new_results[0][0][1] == pytest.approx(1.0)
+
+    # FAISS can return the nearest available vector even when
+    # its similarity is zero. Therefore, check the score.
+    old_results = manager.search(
+        tenant_a,
+        np.array([1.0, 0.0, 0.0]),
+        k=1,
+    )
+
+    assert old_results[0][0][0] == product_id
+    assert old_results[0][0][1] == pytest.approx(0.0)
+
+    # Verify that the old vector was actually removed.
+    tenant_index = manager._tenant_indexes[tenant_a]
+
+    assert tenant_index.store.ntotal == 1
+    assert len(tenant_index.product_to_vector_id) == 1
+    assert len(tenant_index.vector_to_product_id) == 1
+
+
+def test_upsert_handles_existing_and_new_products(
+    manager, tenant_a
+):
+    existing_product = uuid4()
+    new_product = uuid4()
+
+    manager.add_products(
+        tenant_a,
+        [existing_product],
+        np.array([[1.0, 0.0, 0.0]], dtype=np.float32),
+    )
+
+    manager.upsert_products(
+        tenant_a,
+        [existing_product, new_product],
+        np.array(
+            [
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+            ],
+            dtype=np.float32,
+        ),
+    )
+
+    results = manager.search(
+        tenant_a,
+        np.array([0.0, 1.0, 0.0]),
+        k=2,
+    )
+
+    returned_products = [
+        result[0]
+        for result in results[0]
+    ]
+
+    assert existing_product in returned_products
+    assert new_product in manager._tenant_indexes[
+        tenant_a
+    ].product_to_vector_id
+
+
+def test_upsert_does_not_allow_duplicate_product_ids(
+    manager, tenant_a
+):
+    product_id = uuid4()
+
+    with pytest.raises(ValueError):
+        manager.upsert_products(
+            tenant_a,
+            [product_id, product_id],
+            np.array(
+                [
+                    [1.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0],
+                ],
+                dtype=np.float32,
+            ),
+        )
+
+
+def test_upsert_invalid_embedding_does_not_corrupt_index(
+    manager, tenant_a
+):
+    product_id = uuid4()
+
+    manager.add_products(
+        tenant_a,
+        [product_id],
+        np.array([[1.0, 0.0, 0.0]], dtype=np.float32),
+    )
+
+    with pytest.raises(ValueError):
+        manager.upsert_products(
+            tenant_a,
+            [product_id],
+            np.array([[0.0, 0.0, 0.0]], dtype=np.float32),
+        )
+
+    results = manager.search(
+        tenant_a,
+        np.array([1.0, 0.0, 0.0]),
+        k=1,
+    )
+
+    assert results[0][0][0] == product_id
+    assert results[0][0][1] == pytest.approx(1.0)
+
+
+def test_upsert_rejects_wrong_embedding_dimension(
+    manager, tenant_a
+):
+    product_id = uuid4()
+
+    with pytest.raises(ValueError):
+        manager.upsert_products(
+            tenant_a,
+            [product_id],
+            np.array([[1.0, 0.0]], dtype=np.float32),
+        )
+
+    assert manager.is_tenant_loaded(tenant_a) is False
+
+
+def test_upsert_preserves_tenant_isolation(
+    manager, tenant_a, tenant_b
+):
+    product_a = uuid4()
+    product_b = uuid4()
+
+    manager.upsert_products(
+        tenant_a,
+        [product_a],
+        np.array([[1.0, 0.0, 0.0]], dtype=np.float32),
+    )
+
+    manager.upsert_products(
+        tenant_b,
+        [product_b],
+        np.array([[0.0, 1.0, 0.0]], dtype=np.float32),
+    )
+
+    results_a = manager.search(
+        tenant_a,
+        np.array([1.0, 0.0, 0.0]),
+        k=5,
+    )
+
+    results_b = manager.search(
+        tenant_b,
+        np.array([1.0, 0.0, 0.0]),
+        k=5,
+    )
+
+    assert results_a[0][0][0] == product_a
+    assert all(item[0] != product_a for item in results_b[0])
+
+
+def test_upsert_save_and_load_tenant(
+    manager, tenant_a
+):
+    product_id = uuid4()
+
+    manager.upsert_products(
+        tenant_a,
+        [product_id],
+        np.array([[0.0, 1.0, 0.0]], dtype=np.float32),
+    )
+
+    manager.save_tenant(tenant_a)
+    manager.unload_tenant(tenant_a)
+    manager.load_tenant(tenant_a)
+
+    results = manager.search(
+        tenant_a,
+        np.array([0.0, 1.0, 0.0]),
+        k=1,
+    )
+
+    assert results[0][0][0] == product_id
+    assert results[0][0][1] == pytest.approx(1.0)
+
+
+# ---------------------------------------------------------
+# REMOVE PRODUCTS
+# ---------------------------------------------------------
+
 def test_remove_products(
     manager, tenant_a, products, embeddings
 ):
@@ -191,6 +432,10 @@ def test_remove_unknown_product_returns_zero(
         [uuid4()],
     ) == 0
 
+
+# ---------------------------------------------------------
+# SAVE AND LOAD
+# ---------------------------------------------------------
 
 def test_save_and_load_tenant(
     manager, tenant_a, products, embeddings

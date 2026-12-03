@@ -1,6 +1,7 @@
 
 import json
 import os
+import shutil
 
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -39,8 +40,12 @@ class IndexManager:
         storage_dir: str | Path = "models/tenant_indexes",
     ) -> None:
 
-        if dimension <= 0:
-            raise ValueError("Dimension must be positive.")
+        if (
+            not isinstance(dimension, int)
+            or isinstance(dimension, bool)
+            or dimension <= 0
+        ):
+            raise ValueError("Dimension must be a positive integer.")
 
         self.dimension = dimension
         self.storage_dir = Path(storage_dir)
@@ -77,22 +82,15 @@ class IndexManager:
         with self._lock:
             return tenant_id in self._tenant_indexes
 
-    def add_products(
-        self,
-        tenant_id: UUID | str,
+    @staticmethod
+    def _validate_product_batch(
         product_ids: Sequence[UUID | str],
         embeddings: np.ndarray,
-    ) -> None:
-        """
-        Add products and their embeddings to a tenant's index.
-
-        Duplicate product UUIDs are rejected.
-        """
-
-        tenant_id = self._parse_uuid(tenant_id, "tenant ID")
+    ) -> tuple[list[UUID], np.ndarray]:
+        """Validate product IDs and their corresponding embeddings."""
 
         product_ids = [
-            self._parse_uuid(product_id, "product ID")
+            IndexManager._parse_uuid(product_id, "product ID")
             for product_id in product_ids
         ]
 
@@ -114,6 +112,27 @@ class IndexManager:
 
         if not np.isfinite(embeddings).all():
             raise ValueError("Embeddings contain invalid numeric values.")
+
+        return product_ids, embeddings
+
+    def add_products(
+        self,
+        tenant_id: UUID | str,
+        product_ids: Sequence[UUID | str],
+        embeddings: np.ndarray,
+    ) -> None:
+        """
+        Add new products to a tenant's index.
+
+        Duplicate product UUIDs are rejected.
+        """
+
+        tenant_id = self._parse_uuid(tenant_id, "tenant ID")
+
+        product_ids, embeddings = self._validate_product_batch(
+            product_ids,
+            embeddings,
+        )
 
         with self._lock:
             tenant_index = self._get_or_create_index(tenant_id)
@@ -144,6 +163,116 @@ class IndexManager:
             tenant_index.store.add(embeddings, vector_ids)
 
             for product_id, vector_id in zip(product_ids, vector_ids):
+                vector_id = int(vector_id)
+
+                tenant_index.product_to_vector_id[product_id] = vector_id
+                tenant_index.vector_to_product_id[vector_id] = product_id
+
+            tenant_index.next_vector_id += len(product_ids)
+
+    def upsert_products(
+        self,
+        tenant_id: UUID | str,
+        product_ids: Sequence[UUID | str],
+        embeddings: np.ndarray,
+    ) -> None:
+        """
+        Insert new products or replace existing product embeddings.
+
+        Existing products receive new FAISS vector IDs.
+
+        All embeddings are validated before modifying the current index.
+        The manager lock prevents searches from observing intermediate
+        mapping changes within this process.
+        """
+
+        tenant_id = self._parse_uuid(tenant_id, "tenant ID")
+
+        product_ids, embeddings = self._validate_product_batch(
+            product_ids,
+            embeddings,
+        )
+
+        # Validate vector dimensions, zero vectors, and normalization
+        # before modifying the existing tenant index.
+        validation_store = FaissStore(dimension=self.dimension)
+
+        validation_store.add(
+            embeddings,
+            np.arange(len(product_ids), dtype=np.int64),
+        )
+
+        with self._lock:
+            tenant_index = self._get_or_create_index(tenant_id)
+
+            max_id = np.iinfo(np.int64).max
+
+            if (
+                tenant_index.next_vector_id + len(product_ids) - 1
+                > max_id
+            ):
+                raise OverflowError("FAISS vector ID limit exceeded.")
+
+            new_vector_ids = np.arange(
+                tenant_index.next_vector_id,
+                tenant_index.next_vector_id + len(product_ids),
+                dtype=np.int64,
+            )
+
+            existing_vector_ids = [
+                tenant_index.product_to_vector_id[product_id]
+                for product_id in product_ids
+                if product_id in tenant_index.product_to_vector_id
+            ]
+
+            # Insert replacement vectors before removing existing ones.
+            tenant_index.store.add(
+                embeddings,
+                new_vector_ids,
+            )
+
+            try:
+                if existing_vector_ids:
+                    removed = tenant_index.store.remove(
+                        np.asarray(
+                            existing_vector_ids,
+                            dtype=np.int64,
+                        )
+                    )
+
+                    if removed != len(existing_vector_ids):
+                        raise RuntimeError(
+                            "FAISS removal count does not match "
+                            "existing product mappings."
+                        )
+
+            except Exception:
+                # Remove newly inserted vectors if replacement fails.
+                rollback_removed = tenant_index.store.remove(
+                    new_vector_ids
+                )
+
+                if rollback_removed != len(new_vector_ids):
+                    raise RuntimeError(
+                        "Failed to roll back newly inserted vectors."
+                    )
+
+                raise
+
+            # Remove old mappings after successful vector replacement.
+            for product_id in product_ids:
+                old_vector_id = tenant_index.product_to_vector_id.get(
+                    product_id
+                )
+
+                if old_vector_id is not None:
+                    tenant_index.vector_to_product_id.pop(old_vector_id)
+
+            # Publish the new product-to-vector mappings.
+            for product_id, vector_id in zip(
+                product_ids,
+                new_vector_ids,
+            ):
                 vector_id = int(vector_id)
 
                 tenant_index.product_to_vector_id[product_id] = vector_id
@@ -235,10 +364,15 @@ class IndexManager:
                     f"No index is loaded for tenant {tenant_id}."
                 )
 
-            vector_ids = [
-                tenant_index.product_to_vector_id[product_id]
+            existing_products = [
+                product_id
                 for product_id in product_ids
                 if product_id in tenant_index.product_to_vector_id
+            ]
+
+            vector_ids = [
+                tenant_index.product_to_vector_id[product_id]
+                for product_id in existing_products
             ]
 
             if not vector_ids:
@@ -254,11 +388,7 @@ class IndexManager:
                 )
 
             for product_id, vector_id in zip(
-                [
-                    product_id
-                    for product_id in product_ids
-                    if product_id in tenant_index.product_to_vector_id
-                ],
+                existing_products,
                 vector_ids,
             ):
                 tenant_index.product_to_vector_id.pop(product_id)
@@ -344,7 +474,6 @@ class IndexManager:
 
             except Exception:
                 if temporary_dir.exists():
-                    import shutil
                     shutil.rmtree(temporary_dir)
 
                 raise
