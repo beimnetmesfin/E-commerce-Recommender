@@ -152,3 +152,61 @@ def test_load_missing_file_raises_error(tmp_path):
 def test_reject_invalid_search_k(store):
     with pytest.raises(ValueError):
         store.search(np.array([1.0, 0.0, 0.0]), k=0)
+
+
+# -------------------------------------------------------------------
+# Vector ID integrity tests
+# -------------------------------------------------------------------
+
+
+def test_vector_ids_returns_stored_ids(store, vectors, vector_ids):
+    store.add(vectors, vector_ids)
+
+    assert store.vector_ids == frozenset({101, 102, 103})
+
+
+def test_vector_ids_updates_after_removal(store, vectors, vector_ids):
+    store.add(vectors, vector_ids)
+
+    store.remove(np.array([102], dtype=np.int64))
+
+    assert store.vector_ids == frozenset({101, 103})
+
+
+def test_vector_ids_clears_after_reset(store, vectors, vector_ids):
+    store.add(vectors, vector_ids)
+
+    store.reset()
+
+    assert store.vector_ids == frozenset()
+
+
+def test_vector_ids_returns_immutable_snapshot(
+    store,
+    vectors,
+    vector_ids,
+):
+    store.add(vectors, vector_ids)
+
+    returned_ids = store.vector_ids
+
+    with pytest.raises(AttributeError):
+        returned_ids.add(104)
+
+    assert store.vector_ids == frozenset({101, 102, 103})
+
+
+def test_vector_ids_are_restored_after_loading(
+    tmp_path,
+    vectors,
+    vector_ids,
+):
+    store = FaissStore(dimension=3)
+    store.add(vectors, vector_ids)
+
+    index_path = tmp_path / "test.index"
+    store.save(index_path)
+
+    loaded_store = FaissStore.load(index_path)
+
+    assert loaded_store.vector_ids == frozenset({101, 102, 103})

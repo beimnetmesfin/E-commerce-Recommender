@@ -1,4 +1,5 @@
 
+import json
 from uuid import uuid4
 
 import numpy as np
@@ -206,7 +207,6 @@ def test_upsert_replaces_existing_product_embedding(
         np.array([[0.0, 1.0, 0.0]], dtype=np.float32),
     )
 
-    # The updated embedding should match the new direction.
     new_results = manager.search(
         tenant_a,
         np.array([0.0, 1.0, 0.0]),
@@ -216,8 +216,6 @@ def test_upsert_replaces_existing_product_embedding(
     assert new_results[0][0][0] == product_id
     assert new_results[0][0][1] == pytest.approx(1.0)
 
-    # FAISS can return the nearest available vector even when
-    # its similarity is zero. Therefore, check the score.
     old_results = manager.search(
         tenant_a,
         np.array([1.0, 0.0, 0.0]),
@@ -227,7 +225,6 @@ def test_upsert_replaces_existing_product_embedding(
     assert old_results[0][0][0] == product_id
     assert old_results[0][0][1] == pytest.approx(0.0)
 
-    # Verify that the old vector was actually removed.
     tenant_index = manager._tenant_indexes[tenant_a]
 
     assert tenant_index.store.ntotal == 1
@@ -479,3 +476,199 @@ def test_unload_unknown_tenant_raises_error(
 ):
     with pytest.raises(KeyError):
         manager.unload_tenant(tenant_a)
+
+
+# ---------------------------------------------------------
+# FULL TENANT INDEX REPLACEMENT
+# ---------------------------------------------------------
+
+def test_replace_tenant_index_replaces_all_existing_products(
+    manager, tenant_a
+):
+    old_product = uuid4()
+    new_products = [uuid4(), uuid4()]
+
+    manager.add_products(
+        tenant_a,
+        [old_product],
+        np.array([[1.0, 0.0, 0.0]], dtype=np.float32),
+    )
+
+    manager.replace_tenant_index(
+        tenant_a,
+        new_products,
+        np.array(
+            [
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+            ],
+            dtype=np.float32,
+        ),
+    )
+
+    tenant_index = manager._tenant_indexes[tenant_a]
+
+    assert tenant_index.store.ntotal == 2
+    assert set(tenant_index.product_to_vector_id) == set(new_products)
+
+    results = manager.search(
+        tenant_a,
+        np.array([0.0, 1.0, 0.0]),
+        k=5,
+    )
+
+    returned_products = {
+        product_id
+        for product_id, _ in results[0]
+    }
+
+    assert old_product not in returned_products
+    assert set(new_products).issubset(returned_products)
+
+
+def test_replace_tenant_index_preserves_old_index_on_invalid_embeddings(
+    manager, tenant_a
+):
+    old_product = uuid4()
+    new_product = uuid4()
+
+    manager.add_products(
+        tenant_a,
+        [old_product],
+        np.array([[1.0, 0.0, 0.0]], dtype=np.float32),
+    )
+
+    with pytest.raises(ValueError):
+        manager.replace_tenant_index(
+            tenant_a,
+            [new_product],
+            np.array([[0.0, 0.0, 0.0]], dtype=np.float32),
+        )
+
+    results = manager.search(
+        tenant_a,
+        np.array([1.0, 0.0, 0.0]),
+        k=1,
+    )
+
+    assert results[0][0][0] == old_product
+    assert manager._tenant_indexes[tenant_a].store.ntotal == 1
+
+
+def test_replace_tenant_index_persists_new_index(
+    manager, tenant_a
+):
+    old_product = uuid4()
+    new_product = uuid4()
+
+    manager.add_products(
+        tenant_a,
+        [old_product],
+        np.array([[1.0, 0.0, 0.0]], dtype=np.float32),
+    )
+
+    manager.replace_tenant_index(
+        tenant_a,
+        [new_product],
+        np.array([[0.0, 1.0, 0.0]], dtype=np.float32),
+    )
+
+    manager.unload_tenant(tenant_a)
+    manager.load_tenant(tenant_a)
+
+    results = manager.search(
+        tenant_a,
+        np.array([0.0, 1.0, 0.0]),
+        k=1,
+    )
+
+    assert results[0][0][0] == new_product
+
+
+# ---------------------------------------------------------
+# PERSISTENCE INTEGRITY
+# ---------------------------------------------------------
+
+def test_load_rejects_mismatched_faiss_and_mapping_ids(
+    manager,
+    tenant_a,
+    products,
+    embeddings,
+    tmp_path,
+):
+    manager.add_products(tenant_a, products, embeddings)
+    manager.save_tenant(tenant_a)
+    manager.unload_tenant(tenant_a)
+
+    tenant_dir = tmp_path / str(tenant_a)
+    manifest_path = tenant_dir / "manifest.json"
+
+    manifest = json.loads(
+        manifest_path.read_text(encoding="utf-8")
+    )
+
+    snapshot_dir = tenant_dir / manifest["generation"]
+    mapping_path = snapshot_dir / "mapping.json"
+
+    mapping = json.loads(
+        mapping_path.read_text(encoding="utf-8")
+    )
+
+    mapping["products"][1]["vector_id"] = 0
+
+    mapping_path.write_text(
+        json.dumps(mapping, indent=2),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="FAISS index and product mapping IDs differ",
+    ):
+        manager.load_tenant(tenant_a)
+
+    assert manager.is_tenant_loaded(tenant_a) is False
+
+
+def test_load_rejects_duplicate_product_ids_in_mapping(
+    manager,
+    tenant_a,
+    products,
+    embeddings,
+    tmp_path,
+):
+    manager.add_products(tenant_a, products, embeddings)
+    manager.save_tenant(tenant_a)
+    manager.unload_tenant(tenant_a)
+
+    tenant_dir = tmp_path / str(tenant_a)
+    manifest_path = tenant_dir / "manifest.json"
+
+    manifest = json.loads(
+        manifest_path.read_text(encoding="utf-8")
+    )
+
+    snapshot_dir = tenant_dir / manifest["generation"]
+    mapping_path = snapshot_dir / "mapping.json"
+
+    mapping = json.loads(
+        mapping_path.read_text(encoding="utf-8")
+    )
+
+    # Make two mapping records point to the same product UUID.
+    mapping["products"][1]["product_id"] = (
+        mapping["products"][0]["product_id"]
+    )
+
+    mapping_path.write_text(
+        json.dumps(mapping, indent=2),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="Duplicate saved product UUID",
+    ):
+        manager.load_tenant(tenant_a)
+
+    assert manager.is_tenant_loaded(tenant_a) is False

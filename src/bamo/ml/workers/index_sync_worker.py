@@ -1,11 +1,9 @@
 
 from datetime import datetime, timedelta, timezone
-import hashlib
 import logging
-import struct
 from uuid import UUID
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
 from bamo.database.models.index_sync_job import IndexSyncJob
@@ -13,6 +11,10 @@ from bamo.database.models.product import Product
 from bamo.ml.embeddings.service import EmbeddingService
 from bamo.ml.feature_engineering.product_text import build_product_text
 from bamo.ml.vector_store.index_manager import IndexManager
+from bamo.ml.workers.tenant_lock import (
+    acquire_tenant_lock,
+    tenant_lock_keys,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -52,45 +54,16 @@ class IndexSyncWorker:
 
     @staticmethod
     def _tenant_lock_keys(tenant_id: UUID) -> tuple[int, int]:
-        """
-        Generate deterministic PostgreSQL advisory-lock keys.
-
-        A 64-bit BLAKE2 digest is split into two signed 32-bit integers.
-        """
-
-        digest = hashlib.blake2b(
-            tenant_id.bytes,
-            digest_size=8,
-        ).digest()
-
-        return struct.unpack("!ii", digest)
+        """Compatibility wrapper for the shared tenant-lock helper."""
+        return tenant_lock_keys(tenant_id)
 
     def _acquire_tenant_lock(
         self,
         db: Session,
         tenant_id: UUID,
     ) -> None:
-        """
-        Acquire a transaction-scoped PostgreSQL lock for one tenant.
-
-        The lock remains held until the SQLAlchemy transaction commits
-        or rolls back.
-        """
-
-        if db.get_bind().dialect.name != "postgresql":
-            logger.debug(
-                "PostgreSQL advisory locks are unavailable for this "
-                "database dialect. Assuming single-worker test execution."
-            )
-            return
-
-        key1, key2 = self._tenant_lock_keys(tenant_id)
-
-        db.execute(
-            select(
-                func.pg_advisory_xact_lock(key1, key2)
-            )
-        )
+        """Compatibility wrapper for the shared tenant-lock helper."""
+        acquire_tenant_lock(db, tenant_id)
 
     def _reload_tenant_index(self, tenant_id: UUID) -> bool:
         """

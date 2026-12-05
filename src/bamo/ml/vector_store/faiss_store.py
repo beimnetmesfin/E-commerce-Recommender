@@ -37,6 +37,12 @@ class FaissStore:
         with self._lock:
             return self._index.ntotal
 
+    @property
+    def vector_ids(self) -> frozenset[int]:
+        """Return an immutable snapshot of stored vector IDs."""
+        with self._lock:
+            return frozenset(self._vector_ids)
+
     @staticmethod
     def _normalize_vectors(
         vectors: np.ndarray,

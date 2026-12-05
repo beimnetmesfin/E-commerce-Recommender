@@ -22,6 +22,7 @@ class TenantIndex:
     product_to_vector_id: dict[UUID, int] = field(default_factory=dict)
     vector_to_product_id: dict[int, UUID] = field(default_factory=dict)
     next_vector_id: int = 1
+    generation: str | None = None
 
 
 class IndexManager:
@@ -32,6 +33,10 @@ class IndexManager:
 
     Product UUIDs are mapped to integer IDs because FAISS uses
     integer identifiers for indexed vectors.
+
+    The generation field identifies the immutable snapshot currently
+    represented by an in-memory tenant index. Mutations make that
+    generation unknown until the index is successfully saved.
     """
 
     def __init__(
@@ -39,7 +44,6 @@ class IndexManager:
         dimension: int = 384,
         storage_dir: str | Path = "models/tenant_indexes",
     ) -> None:
-
         if (
             not isinstance(dimension, int)
             or isinstance(dimension, bool)
@@ -121,11 +125,7 @@ class IndexManager:
         product_ids: Sequence[UUID | str],
         embeddings: np.ndarray,
     ) -> None:
-        """
-        Add new products to a tenant's index.
-
-        Duplicate product UUIDs are rejected.
-        """
+        """Add new products to a tenant's index."""
 
         tenant_id = self._parse_uuid(tenant_id, "tenant ID")
 
@@ -169,6 +169,7 @@ class IndexManager:
                 tenant_index.vector_to_product_id[vector_id] = product_id
 
             tenant_index.next_vector_id += len(product_ids)
+            tenant_index.generation = None
 
     def upsert_products(
         self,
@@ -193,8 +194,6 @@ class IndexManager:
             embeddings,
         )
 
-        # Validate vector dimensions, zero vectors, and normalization
-        # before modifying the existing tenant index.
         validation_store = FaissStore(dimension=self.dimension)
 
         validation_store.add(
@@ -225,7 +224,6 @@ class IndexManager:
                 if product_id in tenant_index.product_to_vector_id
             ]
 
-            # Insert replacement vectors before removing existing ones.
             tenant_index.store.add(
                 embeddings,
                 new_vector_ids,
@@ -247,7 +245,6 @@ class IndexManager:
                         )
 
             except Exception:
-                # Remove newly inserted vectors if replacement fails.
                 rollback_removed = tenant_index.store.remove(
                     new_vector_ids
                 )
@@ -259,7 +256,6 @@ class IndexManager:
 
                 raise
 
-            # Remove old mappings after successful vector replacement.
             for product_id in product_ids:
                 old_vector_id = tenant_index.product_to_vector_id.get(
                     product_id
@@ -268,7 +264,6 @@ class IndexManager:
                 if old_vector_id is not None:
                     tenant_index.vector_to_product_id.pop(old_vector_id)
 
-            # Publish the new product-to-vector mappings.
             for product_id, vector_id in zip(
                 product_ids,
                 new_vector_ids,
@@ -279,6 +274,104 @@ class IndexManager:
                 tenant_index.vector_to_product_id[vector_id] = product_id
 
             tenant_index.next_vector_id += len(product_ids)
+            tenant_index.generation = None
+
+    def replace_tenant_index(
+        self,
+        tenant_id: UUID | str,
+        product_ids: Sequence[UUID | str],
+        embeddings: np.ndarray,
+    ) -> Path:
+        """
+        Completely replace a tenant's existing index.
+
+        A fresh index is built independently from the active index.
+        It is validated and persisted before becoming active in memory.
+
+        If validation or persistence fails, the previous in-memory
+        index remains unchanged.
+
+        The caller must coordinate this operation with other processes
+        using the tenant's PostgreSQL advisory lock.
+        """
+
+        tenant_id = self._parse_uuid(tenant_id, "tenant ID")
+
+        product_ids = [
+            self._parse_uuid(product_id, "product ID")
+            for product_id in product_ids
+        ]
+
+        if len(set(product_ids)) != len(product_ids):
+            raise ValueError("Duplicate product UUIDs are not allowed.")
+
+        embeddings = np.asarray(embeddings, dtype=np.float32)
+
+        if embeddings.ndim != 2:
+            raise ValueError("Embeddings must be two-dimensional.")
+
+        if embeddings.shape != (len(product_ids), self.dimension):
+            raise ValueError(
+                f"Expected embeddings with shape "
+                f"({len(product_ids)}, {self.dimension}), "
+                f"got {embeddings.shape}."
+            )
+
+        if not np.isfinite(embeddings).all():
+            raise ValueError("Embeddings contain invalid numeric values.")
+
+        replacement_store = FaissStore(
+            dimension=self.dimension
+        )
+
+        vector_ids = np.arange(
+            1,
+            len(product_ids) + 1,
+            dtype=np.int64,
+        )
+
+        if product_ids:
+            replacement_store.add(
+                embeddings,
+                vector_ids,
+            )
+
+        replacement_index = TenantIndex(
+            store=replacement_store,
+            product_to_vector_id={
+                product_id: int(vector_id)
+                for product_id, vector_id in zip(
+                    product_ids,
+                    vector_ids,
+                )
+            },
+            vector_to_product_id={
+                int(vector_id): product_id
+                for product_id, vector_id in zip(
+                    product_ids,
+                    vector_ids,
+                )
+            },
+            next_vector_id=len(product_ids) + 1,
+        )
+
+        with self._lock:
+            replacement_manager = IndexManager(
+                dimension=self.dimension,
+                storage_dir=self.storage_dir,
+            )
+
+            replacement_manager._tenant_indexes[tenant_id] = (
+                replacement_index
+            )
+
+            snapshot_path = replacement_manager.save_tenant(
+                tenant_id
+            )
+
+            self._tenant_indexes[tenant_id] = replacement_index
+
+            return snapshot_path
 
     def search(
         self,
@@ -286,12 +379,7 @@ class IndexManager:
         query_embeddings: np.ndarray,
         k: int = 10,
     ) -> list[list[tuple[UUID, float]]]:
-        """
-        Search only the selected tenant's index.
-
-        Returns:
-            A list per query, containing (product UUID, similarity score).
-        """
+        """Search only the selected tenant's index."""
 
         tenant_id = self._parse_uuid(tenant_id, "tenant ID")
 
@@ -317,7 +405,6 @@ class IndexManager:
                 query_results = []
 
                 for score, vector_id in zip(query_scores, query_ids):
-
                     if vector_id == -1:
                         continue
 
@@ -394,6 +481,8 @@ class IndexManager:
                 tenant_index.product_to_vector_id.pop(product_id)
                 tenant_index.vector_to_product_id.pop(vector_id)
 
+            tenant_index.generation = None
+
             return removed
 
     def save_tenant(self, tenant_id: UUID | str) -> Path:
@@ -402,6 +491,9 @@ class IndexManager:
 
         A new snapshot is created first. The manifest is then
         atomically updated to publish the completed snapshot.
+
+        The in-memory generation is updated only after successful
+        manifest publication.
         """
 
         tenant_id = self._parse_uuid(tenant_id, "tenant ID")
@@ -421,6 +513,8 @@ class IndexManager:
 
             temporary_dir = tenant_dir / f".tmp-{generation}"
             snapshot_dir = tenant_dir / generation
+            manifest_temp = tenant_dir / f".manifest-{generation}.tmp"
+            manifest_path = tenant_dir / "manifest.json"
 
             temporary_dir.mkdir()
 
@@ -459,12 +553,6 @@ class IndexManager:
                     "generation": generation,
                 }
 
-                manifest_temp = (
-                    tenant_dir / f".manifest-{generation}.tmp"
-                )
-
-                manifest_path = tenant_dir / "manifest.json"
-
                 manifest_temp.write_text(
                     json.dumps(manifest, indent=2),
                     encoding="utf-8",
@@ -473,12 +561,177 @@ class IndexManager:
                 os.replace(manifest_temp, manifest_path)
 
             except Exception:
-                if temporary_dir.exists():
-                    shutil.rmtree(temporary_dir)
+                shutil.rmtree(
+                    temporary_dir,
+                    ignore_errors=True,
+                )
+
+                try:
+                    manifest_temp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+                active_generation = None
+
+                try:
+                    current_manifest = json.loads(
+                        manifest_path.read_text(encoding="utf-8")
+                    )
+
+                    if current_manifest.get("tenant_id") == str(tenant_id):
+                        active_generation = UUID(
+                            str(current_manifest["generation"])
+                        ).hex
+
+                except Exception:
+                    active_generation = None
+
+                if (
+                    snapshot_dir.exists()
+                    and active_generation is not None
+                    and active_generation != generation
+                ):
+                    shutil.rmtree(
+                        snapshot_dir,
+                        ignore_errors=True,
+                    )
 
                 raise
 
+            tenant_index.generation = generation
+
             return snapshot_dir
+
+    def _read_published_generation(self, tenant_id: UUID) -> str:
+        """Read and validate the generation currently published."""
+
+        tenant_dir = self.storage_dir / str(tenant_id)
+        manifest_path = tenant_dir / "manifest.json"
+
+        if not manifest_path.is_file():
+            raise FileNotFoundError(
+                f"No saved index exists for tenant {tenant_id}."
+            )
+
+        try:
+            manifest = json.loads(
+                manifest_path.read_text(encoding="utf-8")
+            )
+
+            if manifest.get("tenant_id") != str(tenant_id):
+                raise ValueError(
+                    "Tenant ID in manifest does not match."
+                )
+
+            generation = UUID(
+                str(manifest["generation"])
+            ).hex
+
+        except (KeyError, json.JSONDecodeError) as exc:
+            raise ValueError(
+                "Invalid tenant index metadata."
+            ) from exc
+
+        return generation
+
+    def _load_tenant_snapshot(
+        self,
+        tenant_id: UUID,
+    ) -> TenantIndex:
+        """
+        Read and validate a published snapshot without changing
+        the manager's active in-memory index.
+        """
+
+        generation = self._read_published_generation(tenant_id)
+
+        tenant_dir = self.storage_dir / str(tenant_id)
+        snapshot_dir = tenant_dir / generation
+
+        try:
+            mapping = json.loads(
+                (snapshot_dir / "mapping.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                "Invalid tenant index metadata."
+            ) from exc
+
+        if mapping.get("tenant_id") != str(tenant_id):
+            raise ValueError(
+                "Tenant ID in product mapping does not match."
+            )
+
+        if mapping.get("dimension") != self.dimension:
+            raise ValueError(
+                "Saved index dimension does not match configuration."
+            )
+
+        product_to_vector_id = {}
+        vector_to_product_id = {}
+
+        for record in mapping.get("products", []):
+            product_id = self._parse_uuid(
+                record["product_id"],
+                "product ID",
+            )
+
+            vector_id = record["vector_id"]
+
+            if (
+                not isinstance(vector_id, int)
+                or isinstance(vector_id, bool)
+                or vector_id < 0
+            ):
+                raise ValueError("Invalid saved vector ID.")
+
+            if product_id in product_to_vector_id:
+                raise ValueError("Duplicate saved product UUID.")
+
+            if vector_id in vector_to_product_id:
+                raise ValueError("Duplicate saved vector ID.")
+
+            product_to_vector_id[product_id] = vector_id
+            vector_to_product_id[vector_id] = product_id
+
+        next_vector_id = mapping.get("next_vector_id")
+
+        if (
+            not isinstance(next_vector_id, int)
+            or isinstance(next_vector_id, bool)
+            or next_vector_id < 1
+        ):
+            raise ValueError("Invalid next vector ID.")
+
+        if vector_to_product_id and (
+            next_vector_id <= max(vector_to_product_id)
+        ):
+            raise ValueError("Invalid next vector ID sequence.")
+
+        store = FaissStore.load(
+            snapshot_dir / "index.faiss",
+            expected_dimension=self.dimension,
+        )
+
+        if store.ntotal != len(product_to_vector_id):
+            raise ValueError(
+                "FAISS index and product mapping counts differ."
+            )
+
+        if store.vector_ids != frozenset(vector_to_product_id):
+            raise ValueError(
+                "FAISS index and product mapping IDs differ"
+            )
+
+        return TenantIndex(
+            store=store,
+            product_to_vector_id=product_to_vector_id,
+            vector_to_product_id=vector_to_product_id,
+            next_vector_id=next_vector_id,
+            generation=generation,
+        )
 
     def load_tenant(self, tenant_id: UUID | str) -> None:
         """Load a tenant index and its UUID mapping from disk."""
@@ -491,108 +744,53 @@ class IndexManager:
                     "Tenant index is already loaded."
                 )
 
-            tenant_dir = self.storage_dir / str(tenant_id)
-            manifest_path = tenant_dir / "manifest.json"
+            tenant_index = self._load_tenant_snapshot(tenant_id)
 
-            if not manifest_path.is_file():
-                raise FileNotFoundError(
-                    f"No saved index exists for tenant {tenant_id}."
-                )
+            self._tenant_indexes[tenant_id] = tenant_index
 
-            try:
-                manifest = json.loads(
-                    manifest_path.read_text(encoding="utf-8")
-                )
+    def refresh_tenant(self, tenant_id: UUID | str) -> bool:
+        """
+        Refresh a tenant's in-memory index from its published snapshot.
 
-                if manifest.get("tenant_id") != str(tenant_id):
-                    raise ValueError(
-                        "Tenant ID in manifest does not match."
-                    )
+        Returns True when a new snapshot is loaded and False when the
+        currently loaded index already represents the published
+        generation.
 
-                generation = UUID(
-                    str(manifest["generation"])
-                ).hex
+        The caller MUST hold the existing PostgreSQL transaction-scoped
+        tenant advisory lock for the duration of this operation. This
+        coordinates refresh with workers, rebuilds, and generation
+        cleanup across processes.
 
-                snapshot_dir = tenant_dir / generation
+        The previous in-memory index is retained if loading or validating
+        the new snapshot fails.
+        """
 
-                mapping = json.loads(
-                    (snapshot_dir / "mapping.json").read_text(
-                        encoding="utf-8"
-                    )
-                )
+        tenant_id = self._parse_uuid(tenant_id, "tenant ID")
 
-            except (KeyError, json.JSONDecodeError) as exc:
-                raise ValueError(
-                    "Invalid tenant index metadata."
-                ) from exc
+        with self._lock:
+            published_generation = self._read_published_generation(
+                tenant_id
+            )
 
-            if mapping.get("tenant_id") != str(tenant_id):
-                raise ValueError(
-                    "Tenant ID in product mapping does not match."
-                )
-
-            if mapping.get("dimension") != self.dimension:
-                raise ValueError(
-                    "Saved index dimension does not match configuration."
-                )
-
-            product_to_vector_id = {}
-            vector_to_product_id = {}
-
-            for record in mapping.get("products", []):
-                product_id = self._parse_uuid(
-                    record["product_id"],
-                    "product ID",
-                )
-
-                vector_id = record["vector_id"]
-
-                if (
-                    not isinstance(vector_id, int)
-                    or isinstance(vector_id, bool)
-                    or vector_id < 0
-                ):
-                    raise ValueError("Invalid saved vector ID.")
-
-                if product_id in product_to_vector_id:
-                    raise ValueError("Duplicate saved product UUID.")
-
-                if vector_id in vector_to_product_id:
-                    raise ValueError("Duplicate saved vector ID.")
-
-                product_to_vector_id[product_id] = vector_id
-                vector_to_product_id[vector_id] = product_id
-
-            next_vector_id = mapping.get("next_vector_id")
+            current_index = self._tenant_indexes.get(tenant_id)
 
             if (
-                not isinstance(next_vector_id, int)
-                or isinstance(next_vector_id, bool)
-                or next_vector_id < 1
+                current_index is not None
+                and current_index.generation == published_generation
             ):
-                raise ValueError("Invalid next vector ID.")
+                return False
 
-            if vector_to_product_id and (
-                next_vector_id <= max(vector_to_product_id)
-            ):
-                raise ValueError("Invalid next vector ID sequence.")
+            replacement_index = self._load_tenant_snapshot(tenant_id)
 
-            store = FaissStore.load(
-                snapshot_dir / "index.faiss",
-                expected_dimension=self.dimension,
-            )
-
-            if store.ntotal != len(product_to_vector_id):
-                raise ValueError(
-                    "FAISS index and product mapping counts differ."
+            if replacement_index.generation != published_generation:
+                raise RuntimeError(
+                    "Published tenant index generation changed "
+                    "during refresh. Retry while holding the tenant lock."
                 )
 
-            self._tenant_indexes[tenant_id] = TenantIndex(
-                store=store,
-                product_to_vector_id=product_to_vector_id,
-                vector_to_product_id=vector_to_product_id,
-                next_vector_id=next_vector_id,
-            )
+            self._tenant_indexes[tenant_id] = replacement_index
+
+            return True
 
     def unload_tenant(self, tenant_id: UUID | str) -> None:
         """Remove a tenant's index from memory without deleting files."""

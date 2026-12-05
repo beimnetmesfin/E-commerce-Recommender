@@ -1,4 +1,5 @@
 
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 import numpy as np
@@ -432,3 +433,112 @@ def test_worker_reloads_latest_snapshot_before_synchronizing(
 
     assert second_product.id in returned_product_ids
     assert product.id in returned_product_ids
+
+
+def test_published_snapshot_is_recovered_when_job_completion_fails(
+    db_session,
+    tenant,
+    product,
+    worker,
+    index_manager,
+    embedding_service,
+):
+    """
+    A snapshot can be published even if the outbox job is not completed.
+
+    A retry must reload that snapshot and safely upsert the same product
+    without creating a duplicate vector.
+    """
+
+    job = create_sync_job(
+        db_session,
+        tenant.id,
+        product.id,
+    )
+
+    original_mark_completed = worker._mark_completed
+    completion_attempts = []
+
+    def fail_first_completion(db, job_id):
+        completion_attempts.append(job_id)
+
+        if len(completion_attempts) == 1:
+            raise RuntimeError(
+                "Simulated failure after snapshot publication."
+            )
+
+        original_mark_completed(db, job_id)
+
+    worker._mark_completed = fail_first_completion
+
+    # First attempt: the index is published, but job completion fails.
+    assert worker.process_next_job(db_session) is True
+
+    failed_completion_job = get_job(db_session, job.id)
+
+    assert failed_completion_job.status == "pending"
+    assert failed_completion_job.attempts == 1
+    assert failed_completion_job.locked_at is None
+    assert (
+        failed_completion_job.last_error
+        == "Simulated failure after snapshot publication."
+    )
+
+    # Verify that the snapshot was actually published.
+    assert index_manager.is_tenant_loaded(tenant.id)
+
+    persisted_manager = IndexManager(
+        dimension=4,
+        storage_dir=index_manager.storage_dir,
+    )
+
+    persisted_manager.load_tenant(tenant.id)
+
+    persisted_results = persisted_manager.search(
+        tenant.id,
+        np.asarray([[0.0, 1.0, 0.0, 0.0]], dtype=np.float32),
+        k=10,
+    )
+
+    assert len(persisted_results[0]) == 1
+    assert persisted_results[0][0][0] == product.id
+
+    # Make the retry immediately available instead of waiting 30 seconds.
+    failed_completion_job.available_at = (
+        datetime.now(timezone.utc) - timedelta(seconds=1)
+    )
+    db_session.commit()
+
+    # Second attempt: reload the published snapshot and complete the job.
+    assert worker.process_next_job(db_session) is True
+
+    completed_job = get_job(db_session, job.id)
+
+    assert completed_job.status == "completed"
+    assert completed_job.attempts == 2
+    assert completed_job.locked_at is None
+    assert completed_job.last_error is None
+    assert completed_job.processed_at is not None
+
+    assert len(completion_attempts) == 2
+    assert completion_attempts == [job.id, job.id]
+
+    # The product should still have exactly one vector after retry.
+    verification_manager = IndexManager(
+        dimension=4,
+        storage_dir=index_manager.storage_dir,
+    )
+
+    verification_manager.load_tenant(tenant.id)
+
+    final_results = verification_manager.search(
+        tenant.id,
+        np.asarray([[0.0, 1.0, 0.0, 0.0]], dtype=np.float32),
+        k=10,
+    )
+
+    assert len(final_results[0]) == 1
+    assert final_results[0][0][0] == product.id
+
+    # Both attempts should have encoded the product.
+    assert len(embedding_service.encoded_texts) == 2

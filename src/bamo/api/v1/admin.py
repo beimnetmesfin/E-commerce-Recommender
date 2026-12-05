@@ -1,4 +1,4 @@
-
+import logging
 from uuid import UUID
 
 from fastapi import (
@@ -8,12 +8,16 @@ from fastapi import (
     Query,
     status,
 )
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from bamo.database.models.product import Product
+from bamo.database.models.tenant import Tenant
 from bamo.dependencies import (
     get_db,
     require_admin,
 )
+from bamo.ml.workers.runtime import get_tenant_index_builder
 from bamo.tenants.schemas import (
     TenantProvisionRequest,
     TenantProvisionResponse,
@@ -28,6 +32,9 @@ from bamo.tenants.service import (
     suspend_tenant,
     reactivate_tenant,
 )
+
+
+logger = logging.getLogger(__name__)
 
 
 router = APIRouter(
@@ -122,6 +129,83 @@ def get_tenant_details(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Tenant not found.",
+        )
+
+
+@router.post(
+    "/tenants/{tenant_id}/index/rebuild",
+    status_code=status.HTTP_200_OK,
+)
+def rebuild_tenant_product_index(
+    tenant_id: UUID,
+    db: Session = Depends(get_db),
+    index_builder=Depends(get_tenant_index_builder),
+):
+    """
+    Completely rebuild the product index for one active tenant.
+
+    The database transaction is committed after a successful build
+    to release the transaction-scoped tenant advisory lock.
+    """
+
+    tenant = db.scalar(
+        select(Tenant).where(Tenant.id == tenant_id)
+    )
+
+    if tenant is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Tenant not found.",
+        )
+
+    if not tenant.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot rebuild the index for an inactive tenant.",
+        )
+
+    try:
+        index_builder.build_tenant_index(
+            db=db,
+            tenant_id=tenant_id,
+        )
+
+        indexed_product_count = db.scalar(
+            select(func.count())
+            .select_from(Product)
+            .where(
+                Product.tenant_id == tenant_id,
+                Product.is_active.is_(True),
+            )
+        ) or 0
+
+        # Releases the transaction-scoped advisory lock.
+        db.commit()
+
+        logger.info(
+            "Admin rebuilt product index for tenant %s. "
+            "Indexed product count: %s.",
+            tenant_id,
+            indexed_product_count,
+        )
+
+        return {
+            "tenant_id": str(tenant_id),
+            "status": "completed",
+            "indexed_product_count": indexed_product_count,
+        }
+
+    except Exception:
+        db.rollback()
+
+        logger.exception(
+            "Failed to rebuild product index for tenant %s.",
+            tenant_id,
+        )
+
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Tenant index rebuild failed.",
         )
 
 
