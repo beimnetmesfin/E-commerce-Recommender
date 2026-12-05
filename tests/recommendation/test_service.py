@@ -32,9 +32,16 @@ class FakeEmbeddingService:
 
 
 class FakeIndexManager:
-    def __init__(self, dimension=3, results=None):
+    def __init__(
+        self,
+        dimension=3,
+        results=None,
+        product_count=None,
+    ):
         self.dimension = dimension
         self.results = results or []
+        self.product_count = product_count
+
         self.refreshed_tenants = []
         self.searched_tenants = []
         self.search_queries = []
@@ -47,12 +54,19 @@ class FakeIndexManager:
         if self.refresh_error:
             raise self.refresh_error
 
+    def get_product_count(self, tenant_id):
+        return (
+            self.product_count
+            if self.product_count is not None
+            else len(self.results)
+        )
+
     def search(self, tenant_id, query_embeddings, k):
         self.searched_tenants.append(tenant_id)
         self.search_queries.append(query_embeddings)
         self.search_limits.append(k)
 
-        return [self.results]
+        return [self.results[:k]]
 
 
 @pytest.fixture
@@ -273,6 +287,7 @@ def test_passes_query_to_embedding_service(
     tenant_a, _ = tenants
 
     service, embedding_service, index_manager = dependencies
+    index_manager.product_count = 10
 
     service.retrieve_candidates(
         db_session,
@@ -308,6 +323,109 @@ def test_returns_empty_list_when_index_has_no_candidates(
     )
 
     assert results == []
+    assert index_manager.search_limits == []
+
+
+def test_expands_search_when_candidates_are_inactive_or_missing(
+    db_session,
+    tenants,
+    dependencies,
+):
+    tenant_a, _ = tenants
+
+    inactive_product = create_product(
+        db_session,
+        tenant_a.id,
+        active=False,
+        title="Inactive product",
+    )
+
+    product_a = create_product(
+        db_session,
+        tenant_a.id,
+        title="Product A",
+    )
+
+    product_b = create_product(
+        db_session,
+        tenant_a.id,
+        title="Product B",
+    )
+
+    missing_product_id = uuid4()
+
+    service, _, index_manager = dependencies
+
+    index_manager.product_count = 5
+    index_manager.results = [
+        (missing_product_id, 0.99),
+        (inactive_product.id, 0.98),
+        (product_a.id, 0.95),
+        (product_b.id, 0.90),
+        (uuid4(), 0.85),
+    ]
+
+    results = service.retrieve_candidates(
+        db_session,
+        tenant_a.id,
+        "electronics",
+        limit=2,
+    )
+
+    assert [product.id for product, _ in results] == [
+        product_a.id,
+        product_b.id,
+    ]
+
+    assert [score for _, score in results] == [
+        0.95,
+        0.90,
+    ]
+
+    assert index_manager.search_limits == [2, 4]
+
+
+def test_returns_available_products_after_exhausting_index(
+    db_session,
+    tenants,
+    dependencies,
+):
+    tenant_a, _ = tenants
+
+    inactive_product = create_product(
+        db_session,
+        tenant_a.id,
+        active=False,
+    )
+
+    active_product = create_product(
+        db_session,
+        tenant_a.id,
+        title="Only active product",
+    )
+
+    service, _, index_manager = dependencies
+
+    index_manager.product_count = 4
+    index_manager.results = [
+        (uuid4(), 0.99),
+        (inactive_product.id, 0.95),
+        (active_product.id, 0.90),
+        (uuid4(), 0.85),
+    ]
+
+    results = service.retrieve_candidates(
+        db_session,
+        tenant_a.id,
+        "electronics",
+        limit=3,
+    )
+
+    assert [product.id for product, _ in results] == [
+        active_product.id
+    ]
+
+    assert index_manager.search_limits == [3, 4]
 
 
 def test_rejects_invalid_tenant_id(

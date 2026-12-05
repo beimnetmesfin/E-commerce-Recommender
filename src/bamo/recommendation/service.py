@@ -20,6 +20,9 @@ class RecommendationService:
 
     Candidate retrieval uses the tenant's FAISS index, then verifies
     every candidate against the tenant-scoped product database.
+
+    Search expands adaptively when inactive or deleted products leave
+    fewer valid candidates than the requested limit.
     """
 
     def __init__(
@@ -44,9 +47,8 @@ class RecommendationService:
         """
         Refresh the in-memory index under the tenant advisory lock.
 
-        A separate short-lived database session is important:
-        the API request's authentication/catalog session must not
-        retain this transaction-scoped lock.
+        A separate short-lived database session ensures that the API
+        request's database transaction does not retain this lock.
         """
 
         try:
@@ -62,53 +64,16 @@ class RecommendationService:
                 "The tenant does not have a published product index."
             ) from exc
 
-    def retrieve_candidates(
+    def _get_active_candidates(
         self,
         db: Session,
         tenant_id: UUID,
-        query: str,
-        limit: int = 10,
+        ranked_candidates: list[tuple[UUID, float]],
     ) -> list[tuple[Product, float]]:
-        """
-        Retrieve ranked, active product candidates for a tenant.
+        """Verify candidate IDs against active products for one tenant."""
 
-        Returns:
-            Ordered (Product, similarity_score) pairs.
-        """
-
-        if not isinstance(tenant_id, UUID):
-            try:
-                tenant_id = UUID(str(tenant_id))
-            except (ValueError, TypeError, AttributeError) as exc:
-                raise ValueError("Invalid tenant ID.") from exc
-
-        if not isinstance(query, str) or not query.strip():
-            raise ValueError("Query must not be empty.")
-
-        if (
-            not isinstance(limit, int)
-            or isinstance(limit, bool)
-            or not 1 <= limit <= 100
-        ):
-            raise ValueError("Limit must be between 1 and 100.")
-
-        query_embedding = self.embedding_service.encode(
-            [query.strip()],
-            batch_size=1,
-        )
-
-        self._refresh_tenant_index(tenant_id)
-
-        search_results = self.index_manager.search(
-            tenant_id=tenant_id,
-            query_embeddings=query_embedding,
-            k=limit,
-        )
-
-        if not search_results or not search_results[0]:
+        if not ranked_candidates:
             return []
-
-        ranked_candidates = search_results[0]
 
         candidate_ids = [
             product_id
@@ -139,6 +104,92 @@ class RecommendationService:
                 verified_results.append((product, score))
 
         return verified_results
+
+    def retrieve_candidates(
+        self,
+        db: Session,
+        tenant_id: UUID,
+        query: str,
+        limit: int = 10,
+    ) -> list[tuple[Product, float]]:
+        """
+        Retrieve ranked, active product candidates for a tenant.
+
+        Expands FAISS retrieval when database filtering leaves too few
+        valid candidates.
+
+        Returns:
+            Ordered (Product, similarity_score) pairs.
+        """
+
+        if not isinstance(tenant_id, UUID):
+            try:
+                tenant_id = UUID(str(tenant_id))
+            except (ValueError, TypeError, AttributeError) as exc:
+                raise ValueError("Invalid tenant ID.") from exc
+
+        if not isinstance(query, str) or not query.strip():
+            raise ValueError("Query must not be empty.")
+
+        if (
+            not isinstance(limit, int)
+            or isinstance(limit, bool)
+            or not 1 <= limit <= 100
+        ):
+            raise ValueError("Limit must be between 1 and 100.")
+
+        query_embedding = self.embedding_service.encode(
+            [query.strip()],
+            batch_size=1,
+        )
+
+        self._refresh_tenant_index(tenant_id)
+
+        indexed_count = self.index_manager.get_product_count(
+            tenant_id
+        )
+
+        if indexed_count == 0:
+            return []
+
+        # Never request more candidates than the tenant has indexed.
+        search_limit = min(limit, indexed_count)
+
+        while True:
+            search_results = self.index_manager.search(
+                tenant_id=tenant_id,
+                query_embeddings=query_embedding,
+                k=search_limit,
+            )
+
+            if not search_results or not search_results[0]:
+                return []
+
+            ranked_candidates = search_results[0]
+
+            verified_results = self._get_active_candidates(
+                db=db,
+                tenant_id=tenant_id,
+                ranked_candidates=ranked_candidates,
+            )
+
+            if len(verified_results) >= limit:
+                return verified_results[:limit]
+
+            # FAISS returned fewer results than requested. There are
+            # no additional candidates available from this search.
+            if len(ranked_candidates) < search_limit:
+                return verified_results
+
+            # The complete index has already been searched.
+            if search_limit >= indexed_count:
+                return verified_results
+
+            # Expand the candidate pool, without exceeding index size.
+            search_limit = min(
+                search_limit * 2,
+                indexed_count,
+            )
 
 
 def get_recommendation_service() -> RecommendationService:

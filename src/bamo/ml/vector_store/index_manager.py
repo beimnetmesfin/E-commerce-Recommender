@@ -85,6 +85,18 @@ class IndexManager:
 
         with self._lock:
             return tenant_id in self._tenant_indexes
+    def get_product_count(self,tenant_id:UUID| str)->int:
+        """Return the number of indexed products for one tenant"""
+
+        tenant_id=self._parse_uuid(tenant_id,"tenant ID")
+
+        with self._lock:
+            tenant_index=self._tenant_indexes.get(tenant_id)
+
+            if tenant_index is None:
+                raise KeyError(f"No index is loaded for tenant {tenant_id}.")
+
+            return tenant_index.store.ntotal
 
     @staticmethod
     def _validate_product_batch(
