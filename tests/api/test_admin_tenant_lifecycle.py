@@ -11,6 +11,7 @@ from bamo.database.base import Base
 from bamo.database.models import APIKey, Tenant
 from bamo.database.session import get_db
 
+from tests.api.test_security_headers import assert_security_headers
 
 TEST_ADMIN_TOKEN = (
     "test-admin-token-12345678901234567890"
@@ -142,6 +143,7 @@ def test_duplicate_tenant_slug_is_rejected(
     )
 
     assert response.status_code == 409
+    assert_security_headers(response)
 
 
 def test_admin_can_list_tenants(
@@ -299,6 +301,7 @@ def test_nonexistent_tenant_returns_404(
     )
 
     assert response.status_code == 404
+    assert_security_headers(response)
 
 
 def test_tenant_api_key_cannot_access_admin_endpoints(
@@ -326,3 +329,49 @@ def test_admin_endpoints_require_admin_token(client):
     )
 
     assert response.status_code == 401
+
+
+def test_admin_api_key_creation_does_not_log_untrusted_values(
+    client,
+    admin_headers,
+    caplog,
+):
+    import logging
+
+    tenant = provision_test_tenant(
+        client,
+        admin_headers,
+    )
+
+    suspicious_name = (
+        "SENSITIVE-API-KEY-NAME-92841\n"
+        "FORGED-LOG-ENTRY"
+    )
+
+    with caplog.at_level(
+        logging.INFO,
+        logger="bamo.api.v1.admin",
+    ):
+        response = client.post(
+            f"/api/v1/admin/tenants/{tenant['id']}/api-keys",
+            headers=admin_headers,
+            json={"name": suspicious_name},
+        )
+
+    assert response.status_code == 201
+
+    data = response.json()
+    raw_api_key = data["api_key"]
+
+    assert data["name"] == suspicious_name
+    assert raw_api_key.startswith("bamo_live_")
+
+    # Operational identifiers must remain available in logs.
+    assert data["id"] in caplog.text
+    assert tenant["id"] in caplog.text
+
+    # Caller-controlled names and raw credentials must never be logged.
+    assert suspicious_name not in caplog.text
+    assert "SENSITIVE-API-KEY-NAME-92841" not in caplog.text
+    assert "FORGED-LOG-ENTRY" not in caplog.text
+    assert raw_api_key not in caplog.text

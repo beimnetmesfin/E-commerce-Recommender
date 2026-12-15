@@ -1,5 +1,4 @@
-
-from decimal import Decimal
+﻿from decimal import Decimal
 from threading import Event, Thread
 from uuid import uuid4
 
@@ -96,26 +95,30 @@ def postgres_sessions():
         pool_pre_ping=True,
     )
 
-    with engine.connect() as connection:
-        database_name = connection.execute(
-            text("SELECT current_database()")
-        ).scalar_one()
+    try:
+        # Verify the identity of the actual PostgreSQL database.
+        with engine.connect() as connection:
+            database_name = connection.execute(
+                text("SELECT current_database()")
+            ).scalar_one()
 
-    if database_name != "bamo_test":
-        engine.dispose()
-        pytest.skip(
-            "Concurrency tests require the dedicated bamo_test database."
+        # A wrong database is a safety failure, not a skipped test.
+        if database_name != "bamo_test":
+            pytest.fail(
+                "Safety check failed: concurrency tests "
+                "must run against bamo_test."
+            )
+
+        TestingSession = sessionmaker(
+            bind=engine,
+            autoflush=False,
+            expire_on_commit=False,
         )
 
-    TestingSession = sessionmaker(
-        bind=engine,
-        autoflush=False,
-        expire_on_commit=False,
-    )
-
-    try:
         yield TestingSession
+
     finally:
+        # Dispose even if connection validation or the test fails.
         engine.dispose()
 
 
@@ -187,6 +190,9 @@ def test_full_rebuild_and_incremental_worker_serialize_same_tenant(
 
     existing_product_id = None
     new_product_id = None
+
+    builder_thread = None
+    worker_thread = None
 
     try:
         # Create the product that the full rebuild should index.
@@ -290,16 +296,18 @@ def test_full_rebuild_and_incremental_worker_serialize_same_tenant(
         # Always release the rebuild, even if an assertion fails.
         builder_manager.release_replace.set()
 
-        if "builder_thread" in locals():
+        if builder_thread is not None:
             builder_thread.join(timeout=20)
 
-        if "worker_thread" in locals():
+        if worker_thread is not None:
             worker_thread.join(timeout=20)
 
+    assert builder_thread is not None
     assert not builder_thread.is_alive(), "Rebuild thread did not finish."
     assert not builder_errors, f"Rebuild failed: {builder_errors}"
 
-    assert not worker_thread.is_alive(), "Worker thread did not finish."
+    assert worker_thread is not None
+    assert not worker_thread.is_alive(), "Worker did not finish."
     assert not worker_errors, f"Worker failed: {worker_errors}"
 
     assert worker_results == [True]

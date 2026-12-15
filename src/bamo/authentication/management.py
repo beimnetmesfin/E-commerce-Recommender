@@ -52,16 +52,23 @@ def rotate_api_key(
     api_key_id: UUID,
 ) -> tuple[APIKey, str] | None:
     """
-    Replace an active API key belonging to the specified tenant.
+    Replace an active API key belonging to a specific tenant.
 
+    A row-level database lock serializes concurrent rotations.
     Returns the replacement APIKey record and its raw key.
+
     Returns None if the old key does not exist, is inactive,
     or belongs to another tenant.
     """
 
-    statement = select(APIKey).where(
-        APIKey.id == api_key_id,
-        APIKey.tenant_id == tenant_id,
+    statement = (
+        select(APIKey)
+        .where(
+            APIKey.id == api_key_id,
+            APIKey.tenant_id == tenant_id,
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
     )
 
     old_api_key = db.scalar(statement)
@@ -69,13 +76,13 @@ def rotate_api_key(
     if old_api_key is None or not old_api_key.is_active:
         return None
 
-    new_api_key, raw_api_key = create_api_key(
-        tenant_id=tenant_id,
-        name=old_api_key.name,
-        expires_at=old_api_key.expires_at,
-    )
-
     try:
+        new_api_key, raw_api_key = create_api_key(
+            tenant_id=tenant_id,
+            name=old_api_key.name,
+            expires_at=old_api_key.expires_at,
+        )
+
         old_api_key.is_active = False
 
         db.add(new_api_key)

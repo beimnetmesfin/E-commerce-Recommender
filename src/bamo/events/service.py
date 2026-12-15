@@ -1,9 +1,11 @@
-
 from typing import Any
 from uuid import UUID
 
 from sqlalchemy.orm import Session
 
+from bamo.caching.generation import (
+    bump_recommendation_cache_generation,
+)
 from bamo.database.models.event import Event
 from bamo.events.repository import (
     create_event as repository_create_event,
@@ -38,7 +40,6 @@ def create_event(
     customer_id = event_data.get("customer_id")
 
     try:
-        # Verify that the product belongs to this tenant.
         product = get_product_by_id(
             db=db,
             tenant_id=tenant_id,
@@ -48,7 +49,6 @@ def create_event(
         if product is None:
             raise ProductNotFoundError("Product not found.")
 
-        # Verify customer ownership when a customer is provided.
         if customer_id is not None:
             customer = get_customer_by_id(
                 db=db,
@@ -63,6 +63,11 @@ def create_event(
             db=db,
             tenant_id=tenant_id,
             event_data=event_data,
+        )
+
+        bump_recommendation_cache_generation(
+            db=db,
+            tenant_id=tenant_id,
         )
 
         db.commit()

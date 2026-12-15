@@ -12,6 +12,7 @@ from bamo.database.session import get_db
 from bamo.database.models.tenant import Tenant
 from bamo.authentication.api_keys import create_api_key
 
+from tests.api.test_security_headers import assert_security_headers
 
 @pytest.fixture
 def db_session():
@@ -175,6 +176,7 @@ def test_tenant_cannot_revoke_another_tenants_api_key(
 
     assert response.status_code == 404
     assert response.json()["detail"] == "API key not found."
+    assert_security_headers(response)
 
     # Tenant B's API key must remain active.
     auth_response = client.get(
@@ -183,6 +185,7 @@ def test_tenant_cannot_revoke_another_tenants_api_key(
     )
 
     assert auth_response.status_code == 200
+
 
 
 def test_revoking_nonexistent_api_key_returns_404(
@@ -209,3 +212,4 @@ def test_revoking_nonexistent_api_key_returns_404(
 
     assert response.status_code == 404
     assert response.json()["detail"] == "API key not found."
+    assert_security_headers(response)

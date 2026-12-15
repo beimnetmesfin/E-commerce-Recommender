@@ -1,4 +1,4 @@
-
+﻿import json
 from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
@@ -18,6 +18,9 @@ EventType = Literal[
     "add_to_cart",
     "purchase",
 ]
+
+MAX_EVENT_METADATA_BYTES = 16 * 1024
+MAX_EVENT_METADATA_DEPTH = 8
 
 
 class EventCreateRequest(BaseModel):
@@ -52,6 +55,69 @@ class EventCreateRequest(BaseModel):
 
         if not value:
             raise ValueError("Session ID cannot be empty.")
+
+        return value
+
+    @field_validator("occurred_at")
+    @classmethod
+    def require_timezone_aware_datetime(
+        cls,
+        value: datetime | None,
+    ) -> datetime | None:
+        if value is not None and (
+            value.tzinfo is None or value.utcoffset() is None
+        ):
+            raise ValueError(
+                "Datetime values must include a timezone."
+            )
+
+        return value
+
+    @field_validator("event_metadata")
+    @classmethod
+    def validate_event_metadata(
+        cls,
+        value: dict[str, Any],
+    ) -> dict[str, Any]:
+        try:
+            serialized = json.dumps(
+                value,
+                ensure_ascii=False,
+                allow_nan=False,
+                separators=(",", ":"),
+            )
+        except (TypeError, ValueError, OverflowError, RecursionError) as error:
+            raise ValueError(
+                "Event metadata must contain valid JSON values."
+            ) from error
+
+        metadata_size = len(serialized.encode("utf-8"))
+
+        if metadata_size > MAX_EVENT_METADATA_BYTES:
+            raise ValueError(
+                "Event metadata exceeds the maximum size of 16 KiB."
+            )
+
+        containers = [(value, 1)]
+
+        while containers:
+            current, depth = containers.pop()
+
+            if depth > MAX_EVENT_METADATA_DEPTH:
+                raise ValueError(
+                    "Event metadata exceeds the maximum nesting depth."
+                )
+
+            if isinstance(current, dict):
+                children = current.values()
+            elif isinstance(current, list):
+                children = current
+            else:
+                continue
+
+            for child in children:
+                if isinstance(child, (dict, list)):
+                    containers.append((child, depth + 1))
 
         return value
 

@@ -12,8 +12,9 @@ env/
 # Jupyter
 .ipynb_checkpoints/
 
-# Environment variables
-.env
+# Environment variables and secrets
+.env*
+!.env.example
 
 # IDE
 .vscode/
@@ -38,3 +39,6 @@ api/*.db-*
 .pytest_cache/
 build/
 dist/
+
+# Coverage output
+.coverage

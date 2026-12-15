@@ -17,6 +17,7 @@ from bamo.database.models.api_key import APIKey
 from bamo.core.security import hash_api_key
 from bamo.authentication.api_keys import create_api_key
 
+from tests.api.test_security_headers import assert_security_headers
 
 @pytest.fixture
 def db_session():
@@ -177,6 +178,7 @@ def test_invalid_api_key_name_is_rejected(
     )
 
     assert response.status_code == 422
+    assert_security_headers(response)
 
 
 def test_api_key_creation_rejects_unknown_fields(
@@ -195,6 +197,7 @@ def test_api_key_creation_rejects_unknown_fields(
     )
 
     assert response.status_code == 422
+    assert_security_headers(response)
 
 
 def test_api_key_creation_accepts_expiration(

@@ -1,5 +1,4 @@
-
-import json
+﻿import json
 import os
 import shutil
 
@@ -12,6 +11,10 @@ from uuid import UUID, uuid4
 import numpy as np
 
 from bamo.ml.vector_store.faiss_store import FaissStore
+from bamo.ml.vector_store.storage_paths import (
+    TenantStoragePaths,
+    UnsafeStoragePathError,
+)
 
 
 @dataclass
@@ -29,14 +32,8 @@ class IndexManager:
     """
     Manage isolated FAISS indexes for multiple BAMO tenants.
 
-    Each tenant receives an independent FAISS index.
-
-    Product UUIDs are mapped to integer IDs because FAISS uses
-    integer identifiers for indexed vectors.
-
-    The generation field identifies the immutable snapshot currently
-    represented by an in-memory tenant index. Mutations make that
-    generation unknown until the index is successfully saved.
+    Each tenant receives an independent FAISS index. Persistent snapshots
+    are validated against the configured storage root before access.
     """
 
     def __init__(
@@ -53,6 +50,7 @@ class IndexManager:
 
         self.dimension = dimension
         self.storage_dir = Path(storage_dir)
+        self._storage_paths = TenantStoragePaths(self.storage_dir)
 
         self._tenant_indexes: dict[UUID, TenantIndex] = {}
         self._lock = RLock()
@@ -60,7 +58,6 @@ class IndexManager:
     @staticmethod
     def _parse_uuid(value: UUID | str, field_name: str) -> UUID:
         """Validate and normalize a UUID."""
-
         try:
             return value if isinstance(value, UUID) else UUID(str(value))
         except (ValueError, TypeError, AttributeError) as exc:
@@ -70,7 +67,6 @@ class IndexManager:
 
     def _get_or_create_index(self, tenant_id: UUID) -> TenantIndex:
         """Get an existing tenant index or create a new one."""
-
         if tenant_id not in self._tenant_indexes:
             self._tenant_indexes[tenant_id] = TenantIndex(
                 store=FaissStore(dimension=self.dimension)
@@ -80,18 +76,17 @@ class IndexManager:
 
     def is_tenant_loaded(self, tenant_id: UUID | str) -> bool:
         """Check whether a tenant index is loaded in memory."""
-
         tenant_id = self._parse_uuid(tenant_id, "tenant ID")
 
         with self._lock:
             return tenant_id in self._tenant_indexes
-    def get_product_count(self,tenant_id:UUID| str)->int:
-        """Return the number of indexed products for one tenant"""
 
-        tenant_id=self._parse_uuid(tenant_id,"tenant ID")
+    def get_product_count(self, tenant_id: UUID | str) -> int:
+        """Return the number of indexed products for one tenant."""
+        tenant_id = self._parse_uuid(tenant_id, "tenant ID")
 
         with self._lock:
-            tenant_index=self._tenant_indexes.get(tenant_id)
+            tenant_index = self._tenant_indexes.get(tenant_id)
 
             if tenant_index is None:
                 raise KeyError(f"No index is loaded for tenant {tenant_id}.")
@@ -104,7 +99,6 @@ class IndexManager:
         embeddings: np.ndarray,
     ) -> tuple[list[UUID], np.ndarray]:
         """Validate product IDs and their corresponding embeddings."""
-
         product_ids = [
             IndexManager._parse_uuid(product_id, "product ID")
             for product_id in product_ids
@@ -138,7 +132,6 @@ class IndexManager:
         embeddings: np.ndarray,
     ) -> None:
         """Add new products to a tenant's index."""
-
         tenant_id = self._parse_uuid(tenant_id, "tenant ID")
 
         product_ids, embeddings = self._validate_product_batch(
@@ -193,12 +186,8 @@ class IndexManager:
         Insert new products or replace existing product embeddings.
 
         Existing products receive new FAISS vector IDs.
-
         All embeddings are validated before modifying the current index.
-        The manager lock prevents searches from observing intermediate
-        mapping changes within this process.
         """
-
         tenant_id = self._parse_uuid(tenant_id, "tenant ID")
 
         product_ids, embeddings = self._validate_product_batch(
@@ -294,19 +283,7 @@ class IndexManager:
         product_ids: Sequence[UUID | str],
         embeddings: np.ndarray,
     ) -> Path:
-        """
-        Completely replace a tenant's existing index.
-
-        A fresh index is built independently from the active index.
-        It is validated and persisted before becoming active in memory.
-
-        If validation or persistence fails, the previous in-memory
-        index remains unchanged.
-
-        The caller must coordinate this operation with other processes
-        using the tenant's PostgreSQL advisory lock.
-        """
-
+        """Build and persist a complete replacement tenant index."""
         tenant_id = self._parse_uuid(tenant_id, "tenant ID")
 
         product_ids = [
@@ -332,9 +309,7 @@ class IndexManager:
         if not np.isfinite(embeddings).all():
             raise ValueError("Embeddings contain invalid numeric values.")
 
-        replacement_store = FaissStore(
-            dimension=self.dimension
-        )
+        replacement_store = FaissStore(dimension=self.dimension)
 
         vector_ids = np.arange(
             1,
@@ -343,26 +318,17 @@ class IndexManager:
         )
 
         if product_ids:
-            replacement_store.add(
-                embeddings,
-                vector_ids,
-            )
+            replacement_store.add(embeddings, vector_ids)
 
         replacement_index = TenantIndex(
             store=replacement_store,
             product_to_vector_id={
                 product_id: int(vector_id)
-                for product_id, vector_id in zip(
-                    product_ids,
-                    vector_ids,
-                )
+                for product_id, vector_id in zip(product_ids, vector_ids)
             },
             vector_to_product_id={
                 int(vector_id): product_id
-                for product_id, vector_id in zip(
-                    product_ids,
-                    vector_ids,
-                )
+                for product_id, vector_id in zip(product_ids, vector_ids)
             },
             next_vector_id=len(product_ids) + 1,
         )
@@ -377,9 +343,7 @@ class IndexManager:
                 replacement_index
             )
 
-            snapshot_path = replacement_manager.save_tenant(
-                tenant_id
-            )
+            snapshot_path = replacement_manager.save_tenant(tenant_id)
 
             self._tenant_indexes[tenant_id] = replacement_index
 
@@ -392,7 +356,6 @@ class IndexManager:
         k: int = 10,
     ) -> list[list[tuple[UUID, float]]]:
         """Search only the selected tenant's index."""
-
         tenant_id = self._parse_uuid(tenant_id, "tenant ID")
 
         with self._lock:
@@ -430,9 +393,7 @@ class IndexManager:
                             f"{vector_id}."
                         )
 
-                    query_results.append(
-                        (product_id, float(score))
-                    )
+                    query_results.append((product_id, float(score)))
 
                 results.append(query_results)
 
@@ -444,7 +405,6 @@ class IndexManager:
         product_ids: Sequence[UUID | str],
     ) -> int:
         """Remove products from a tenant's index."""
-
         tenant_id = self._parse_uuid(tenant_id, "tenant ID")
 
         product_ids = [
@@ -499,15 +459,11 @@ class IndexManager:
 
     def save_tenant(self, tenant_id: UUID | str) -> Path:
         """
-        Persist a tenant index and its UUID mapping.
+        Persist a tenant index using validated filesystem paths.
 
-        A new snapshot is created first. The manifest is then
-        atomically updated to publish the completed snapshot.
-
-        The in-memory generation is updated only after successful
-        manifest publication.
+        The completed snapshot is published by atomically replacing
+        the tenant manifest.
         """
-
         tenant_id = self._parse_uuid(tenant_id, "tenant ID")
 
         with self._lock:
@@ -518,22 +474,32 @@ class IndexManager:
                     f"No index is loaded for tenant {tenant_id}."
                 )
 
-            tenant_dir = self.storage_dir / str(tenant_id)
-            tenant_dir.mkdir(parents=True, exist_ok=True)
+            tenant_dir = self._storage_paths.tenant_directory(
+                tenant_id,
+                create=True,
+            )
 
             generation = uuid4().hex
 
-            temporary_dir = tenant_dir / f".tmp-{generation}"
-            snapshot_dir = tenant_dir / generation
-            manifest_temp = tenant_dir / f".manifest-{generation}.tmp"
-            manifest_path = tenant_dir / "manifest.json"
+            temporary_name = f".tmp-{generation}"
+            manifest_temp_name = f".manifest-{generation}.tmp"
 
-            temporary_dir.mkdir()
+            temporary_dir = tenant_dir / temporary_name
+            snapshot_dir = tenant_dir / generation
 
             try:
-                tenant_index.store.save(
-                    temporary_dir / "index.faiss"
+                temporary_dir = self._storage_paths.validate_directory(
+                    tenant_dir,
+                    temporary_dir,
+                    create=True,
                 )
+
+                index_path = self._storage_paths.file_path(
+                    temporary_dir,
+                    "index.faiss",
+                )
+
+                tenant_index.store.save(index_path)
 
                 mapping = {
                     "tenant_id": str(tenant_id),
@@ -551,62 +517,94 @@ class IndexManager:
                     ],
                 }
 
-                mapping_path = temporary_dir / "mapping.json"
+                mapping_path = self._storage_paths.file_path(
+                    temporary_dir,
+                    "mapping.json",
+                )
 
                 mapping_path.write_text(
                     json.dumps(mapping, indent=2),
                     encoding="utf-8",
                 )
 
+                temporary_dir = self._storage_paths.validate_directory(
+                    tenant_dir,
+                    temporary_dir,
+                )
+
+                snapshot_dir = self._storage_paths.generation_directory(
+                    tenant_id,
+                    generation,
+                )
+
                 temporary_dir.rename(snapshot_dir)
+
+                snapshot_dir = self._storage_paths.generation_directory(
+                    tenant_id,
+                    generation,
+                )
 
                 manifest = {
                     "tenant_id": str(tenant_id),
                     "generation": generation,
                 }
 
+                manifest_temp = self._storage_paths.file_path(
+                    tenant_dir,
+                    manifest_temp_name,
+                )
+
                 manifest_temp.write_text(
                     json.dumps(manifest, indent=2),
                     encoding="utf-8",
                 )
 
+                manifest_temp = self._storage_paths.file_path(
+                    tenant_dir,
+                    manifest_temp_name,
+                    require_exists=True,
+                )
+
+                manifest_path = self._storage_paths.file_path(
+                    tenant_dir,
+                    "manifest.json",
+                )
+
                 os.replace(manifest_temp, manifest_path)
 
             except Exception:
-                shutil.rmtree(
-                    temporary_dir,
-                    ignore_errors=True,
-                )
+                # Remove only directories that still validate as direct
+                # children of this tenant's validated storage directory.
+                for candidate in (temporary_dir, snapshot_dir):
+                    try:
+                        safe_candidate = (
+                            self._storage_paths.validate_directory(
+                                tenant_dir,
+                                candidate,
+                            )
+                        )
+
+                        if safe_candidate.exists():
+                            shutil.rmtree(
+                                safe_candidate,
+                                ignore_errors=True,
+                            )
+
+                    except (OSError, UnsafeStoragePathError):
+                        pass
 
                 try:
-                    manifest_temp.unlink(missing_ok=True)
-                except OSError:
+                    safe_manifest_temp = (
+                        self._storage_paths.file_path(
+                            tenant_dir,
+                            manifest_temp_name,
+                        )
+                    )
+
+                    safe_manifest_temp.unlink(missing_ok=True)
+
+                except (OSError, UnsafeStoragePathError):
                     pass
-
-                active_generation = None
-
-                try:
-                    current_manifest = json.loads(
-                        manifest_path.read_text(encoding="utf-8")
-                    )
-
-                    if current_manifest.get("tenant_id") == str(tenant_id):
-                        active_generation = UUID(
-                            str(current_manifest["generation"])
-                        ).hex
-
-                except Exception:
-                    active_generation = None
-
-                if (
-                    snapshot_dir.exists()
-                    and active_generation is not None
-                    and active_generation != generation
-                ):
-                    shutil.rmtree(
-                        snapshot_dir,
-                        ignore_errors=True,
-                    )
 
                 raise
 
@@ -616,19 +614,26 @@ class IndexManager:
 
     def _read_published_generation(self, tenant_id: UUID) -> str:
         """Read and validate the generation currently published."""
+        tenant_dir = self._storage_paths.tenant_directory(tenant_id)
 
-        tenant_dir = self.storage_dir / str(tenant_id)
-        manifest_path = tenant_dir / "manifest.json"
-
-        if not manifest_path.is_file():
+        if not tenant_dir.is_dir():
             raise FileNotFoundError(
                 f"No saved index exists for tenant {tenant_id}."
             )
+
+        manifest_path = self._storage_paths.file_path(
+            tenant_dir,
+            "manifest.json",
+            require_exists=True,
+        )
 
         try:
             manifest = json.loads(
                 manifest_path.read_text(encoding="utf-8")
             )
+
+            if not isinstance(manifest, dict):
+                raise ValueError("Invalid tenant index metadata.")
 
             if manifest.get("tenant_id") != str(tenant_id):
                 raise ValueError(
@@ -654,22 +659,36 @@ class IndexManager:
         Read and validate a published snapshot without changing
         the manager's active in-memory index.
         """
-
         generation = self._read_published_generation(tenant_id)
 
-        tenant_dir = self.storage_dir / str(tenant_id)
-        snapshot_dir = tenant_dir / generation
+        snapshot_dir = self._storage_paths.generation_directory(
+            tenant_id,
+            generation,
+        )
+
+        mapping_path = self._storage_paths.file_path(
+            snapshot_dir,
+            "mapping.json",
+            require_exists=True,
+        )
+
+        index_path = self._storage_paths.file_path(
+            snapshot_dir,
+            "index.faiss",
+            require_exists=True,
+        )
 
         try:
             mapping = json.loads(
-                (snapshot_dir / "mapping.json").read_text(
-                    encoding="utf-8"
-                )
+                mapping_path.read_text(encoding="utf-8")
             )
         except json.JSONDecodeError as exc:
             raise ValueError(
                 "Invalid tenant index metadata."
             ) from exc
+
+        if not isinstance(mapping, dict):
+            raise ValueError("Invalid tenant index metadata.")
 
         if mapping.get("tenant_id") != str(tenant_id):
             raise ValueError(
@@ -685,6 +704,9 @@ class IndexManager:
         vector_to_product_id = {}
 
         for record in mapping.get("products", []):
+            if not isinstance(record, dict):
+                raise ValueError("Invalid saved product mapping.")
+
             product_id = self._parse_uuid(
                 record["product_id"],
                 "product ID",
@@ -723,7 +745,7 @@ class IndexManager:
             raise ValueError("Invalid next vector ID sequence.")
 
         store = FaissStore.load(
-            snapshot_dir / "index.faiss",
+            index_path,
             expected_dimension=self.dimension,
         )
 
@@ -747,7 +769,6 @@ class IndexManager:
 
     def load_tenant(self, tenant_id: UUID | str) -> None:
         """Load a tenant index and its UUID mapping from disk."""
-
         tenant_id = self._parse_uuid(tenant_id, "tenant ID")
 
         with self._lock:
@@ -764,19 +785,12 @@ class IndexManager:
         """
         Refresh a tenant's in-memory index from its published snapshot.
 
-        Returns True when a new snapshot is loaded and False when the
-        currently loaded index already represents the published
-        generation.
-
-        The caller MUST hold the existing PostgreSQL transaction-scoped
-        tenant advisory lock for the duration of this operation. This
-        coordinates refresh with workers, rebuilds, and generation
-        cleanup across processes.
+        The caller must hold the existing PostgreSQL transaction-scoped
+        tenant advisory lock for the duration of this operation.
 
         The previous in-memory index is retained if loading or validating
         the new snapshot fails.
         """
-
         tenant_id = self._parse_uuid(tenant_id, "tenant ID")
 
         with self._lock:
@@ -806,7 +820,6 @@ class IndexManager:
 
     def unload_tenant(self, tenant_id: UUID | str) -> None:
         """Remove a tenant's index from memory without deleting files."""
-
         tenant_id = self._parse_uuid(tenant_id, "tenant ID")
 
         with self._lock:

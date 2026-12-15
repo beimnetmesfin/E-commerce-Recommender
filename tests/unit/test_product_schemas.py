@@ -3,6 +3,8 @@ import pytest
 from pydantic import ValidationError
 
 from bamo.catalog.schemas import (
+    MAX_PRODUCT_DESCRIPTION_LENGTH,
+    MAX_PRODUCT_IMAGE_URL_LENGTH,
     ProductCreateRequest,
     ProductUpdateRequest,
 )
@@ -120,3 +122,79 @@ def test_update_product_rejects_unexpected_fields():
             title="Updated Product",
             unknown_field="unexpected",
         )
+
+
+# Product description and image URL length boundary tests
+
+
+@pytest.mark.parametrize(
+    ("field", "maximum"),
+    [
+        ("description", MAX_PRODUCT_DESCRIPTION_LENGTH),
+        ("image_url", MAX_PRODUCT_IMAGE_URL_LENGTH),
+    ],
+)
+def test_create_product_accepts_maximum_field_lengths(field, maximum):
+    data = valid_product_data()
+    data[field] = "x" * maximum
+
+    product = ProductCreateRequest(**data)
+
+    assert len(getattr(product, field)) == maximum
+
+
+@pytest.mark.parametrize(
+    ("field", "maximum"),
+    [
+        ("description", MAX_PRODUCT_DESCRIPTION_LENGTH),
+        ("image_url", MAX_PRODUCT_IMAGE_URL_LENGTH),
+    ],
+)
+def test_create_product_rejects_field_lengths_over_limit(field, maximum):
+    data = valid_product_data()
+    data[field] = "x" * (maximum + 1)
+
+    with pytest.raises(ValidationError):
+        ProductCreateRequest(**data)
+
+
+@pytest.mark.parametrize(
+    ("field", "maximum"),
+    [
+        ("description", MAX_PRODUCT_DESCRIPTION_LENGTH),
+        ("image_url", MAX_PRODUCT_IMAGE_URL_LENGTH),
+    ],
+)
+def test_update_product_accepts_maximum_field_lengths(field, maximum):
+    product = ProductUpdateRequest(**{field: "x" * maximum})
+
+    assert len(getattr(product, field)) == maximum
+
+
+@pytest.mark.parametrize(
+    ("field", "maximum"),
+    [
+        ("description", MAX_PRODUCT_DESCRIPTION_LENGTH),
+        ("image_url", MAX_PRODUCT_IMAGE_URL_LENGTH),
+    ],
+)
+def test_update_product_rejects_field_lengths_over_limit(field, maximum):
+    with pytest.raises(ValidationError):
+        ProductUpdateRequest(**{field: "x" * (maximum + 1)})
+
+
+@pytest.mark.parametrize("field", ["description", "image_url"])
+def test_create_product_accepts_none_for_optional_fields(field):
+    data = valid_product_data()
+    data[field] = None
+
+    product = ProductCreateRequest(**data)
+
+    assert getattr(product, field) is None
+
+
+@pytest.mark.parametrize("field", ["description", "image_url"])
+def test_update_product_accepts_none_for_optional_fields(field):
+    product = ProductUpdateRequest(**{field: None})
+
+    assert getattr(product, field) is None

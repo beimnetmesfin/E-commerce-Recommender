@@ -6,11 +6,19 @@ from fastapi import (
     Depends,
     HTTPException,
     Query,
+    Request,
     status,
 )
+from bamo.ml.workers.safe_logging import log_safe_exception
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from bamo.authentication.api_keys import (
+    create_api_key as build_api_key,
+)
+from bamo.authentication.schemas import APIKeyCreateRequest
+from bamo.config import get_settings
+from bamo.database.models.api_key import APIKey
 from bamo.database.models.product import Product
 from bamo.database.models.tenant import Tenant
 from bamo.dependencies import (
@@ -89,6 +97,72 @@ def create_tenant_for_customer(
             status_code=status.HTTP_409_CONFLICT,
             detail="A tenant with this slug already exists.",
         )
+
+
+@router.post(
+    "/tenants/{tenant_id}/api-keys",
+    status_code=status.HTTP_201_CREATED,
+)
+def create_api_key_for_existing_tenant(
+    tenant_id: UUID,
+    request: APIKeyCreateRequest,
+    db: Session = Depends(get_db),
+):
+    """
+    Create a new API key for an existing active tenant.
+
+    The raw API key is returned only once.
+    Only its secure hash is stored in the database.
+    """
+
+    tenant = db.scalar(
+        select(Tenant).where(Tenant.id == tenant_id)
+    )
+
+    if tenant is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Tenant not found.",
+        )
+
+    if not tenant.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot create an API key for an inactive tenant.",
+        )
+
+    api_key_record, raw_api_key = build_api_key(
+        tenant_id=tenant.id,
+        name=request.name,
+        expires_at=request.expires_at,
+    )
+
+    try:
+        db.add(api_key_record)
+        db.commit()
+        db.refresh(api_key_record)
+
+    except Exception:
+        db.rollback()
+        raise
+
+    logger.info(
+        "Created API key record %s for tenant %s.",
+        api_key_record.id,
+        tenant.id,
+    )
+
+    return {
+        "message": "API key created successfully.",
+        "tenant_id": str(tenant.id),
+        "tenant_name": tenant.name,
+        "api_key": raw_api_key,
+        "id": str(api_key_record.id),
+        "name": api_key_record.name,
+        "key_prefix": api_key_record.key_prefix,
+        "created_at": api_key_record.created_at,
+        "expires_at": api_key_record.expires_at,
+    }
 
 
 @router.get(
@@ -195,12 +269,15 @@ def rebuild_tenant_product_index(
             "indexed_product_count": indexed_product_count,
         }
 
-    except Exception:
+    except Exception as error:
         db.rollback()
 
-        logger.exception(
+        log_safe_exception(
+            logger,
+            logging.ERROR,
             "Failed to rebuild product index for tenant %s.",
             tenant_id,
+            error=error,
         )
 
         raise HTTPException(
@@ -253,3 +330,45 @@ def reactivate_customer_tenant(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Tenant not found.",
         )
+
+
+@router.get("/metrics")
+def get_platform_metrics(request: Request):
+    """
+    Return process-local recommendation cache metrics.
+
+    This route inherits platform administrator authentication.
+    """
+
+    metrics = getattr(
+        request.app.state,
+        "cache_metrics",
+        None,
+    )
+
+    if metrics is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Cache metrics are not initialized.",
+        )
+
+    redis_manager = getattr(
+        request.app.state,
+        "redis_manager",
+        None,
+    )
+
+    settings = get_settings()
+
+    return {
+        "cache": metrics.snapshot(),
+        "redis": {
+            "enabled": settings.redis_enabled,
+            "connected": (
+                redis_manager.available
+                if redis_manager is not None
+                else False
+            ),
+        },
+        "scope": "single_api_worker",
+    }

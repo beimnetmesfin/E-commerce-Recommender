@@ -264,6 +264,7 @@ def test_rebuild_failure_returns_500_and_rolls_back(
     admin_headers,
     session_factory,
     index_builder,
+    caplog
 ):
     tenant = provision_test_tenant(
         client,
@@ -295,6 +296,9 @@ def test_rebuild_failure_returns_500_and_rolls_back(
         )
 
     assert product_count == 0
+    assert "Simulated index build failure." not in caplog.text
+    assert "RuntimeError" in caplog.text
+    assert tenant["id"] in caplog.text
 
 
 def test_rebuild_endpoint_requires_admin_token(client):

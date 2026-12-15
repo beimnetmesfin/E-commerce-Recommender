@@ -1,6 +1,8 @@
 
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+import logging
+from uuid import uuid4
 
 import numpy as np
 import pytest
@@ -12,7 +14,10 @@ from sqlalchemy.pool import StaticPool
 from bamo.database.base import Base
 from bamo.database.models import IndexSyncJob, Product, Tenant
 from bamo.ml.vector_store.index_manager import IndexManager
-from bamo.ml.workers.index_sync_worker import IndexSyncWorker
+from bamo.ml.workers.index_sync_worker import (
+    INDEX_SYNC_FAILURE_MESSAGE,
+    IndexSyncWorker,
+)
 
 
 class FakeEmbeddingService:
@@ -20,13 +25,14 @@ class FakeEmbeddingService:
 
     dimension = 4
 
-    def __init__(self, should_fail=False):
+    def __init__(self, should_fail=False, failure_message=None):
         self.should_fail = should_fail
+        self.failure_message = failure_message or "Simulated embedding failure"
         self.encoded_texts = []
 
     def encode(self, texts, batch_size=32):
         if self.should_fail:
-            raise RuntimeError("Simulated embedding failure")
+            raise RuntimeError(self.failure_message)
 
         self.encoded_texts.extend(texts)
 
@@ -155,6 +161,7 @@ def test_active_product_is_added_to_tenant_index(
 
     assert saved_job.status == "completed"
     assert saved_job.processed_at is not None
+    assert saved_job.claim_token is None
 
     assert index_manager.is_tenant_loaded(tenant.id)
 
@@ -310,8 +317,9 @@ def test_embedding_failure_schedules_retry(
 
     assert saved_job.status == "pending"
     assert saved_job.attempts == 1
-    assert saved_job.last_error == "Simulated embedding failure"
+    assert saved_job.last_error == INDEX_SYNC_FAILURE_MESSAGE
     assert saved_job.locked_at is None
+    assert saved_job.claim_token is None
     assert saved_job.available_at is not None
 
 
@@ -343,8 +351,9 @@ def test_maximum_attempts_marks_job_failed(
 
     assert saved_job.status == "failed"
     assert saved_job.attempts == worker.MAX_ATTEMPTS
-    assert saved_job.last_error == "Simulated embedding failure"
+    assert saved_job.last_error == INDEX_SYNC_FAILURE_MESSAGE
     assert saved_job.locked_at is None
+    assert saved_job.claim_token is None
     assert saved_job.processed_at is not None
 
 
@@ -459,7 +468,7 @@ def test_published_snapshot_is_recovered_when_job_completion_fails(
     original_mark_completed = worker._mark_completed
     completion_attempts = []
 
-    def fail_first_completion(db, job_id):
+    def fail_first_completion(db, job_id, claim_token):
         completion_attempts.append(job_id)
 
         if len(completion_attempts) == 1:
@@ -467,7 +476,7 @@ def test_published_snapshot_is_recovered_when_job_completion_fails(
                 "Simulated failure after snapshot publication."
             )
 
-        original_mark_completed(db, job_id)
+        original_mark_completed(db, job_id, claim_token)
 
     worker._mark_completed = fail_first_completion
 
@@ -479,9 +488,11 @@ def test_published_snapshot_is_recovered_when_job_completion_fails(
     assert failed_completion_job.status == "pending"
     assert failed_completion_job.attempts == 1
     assert failed_completion_job.locked_at is None
+    assert failed_completion_job.claim_token is None
+
     assert (
         failed_completion_job.last_error
-        == "Simulated failure after snapshot publication."
+        == INDEX_SYNC_FAILURE_MESSAGE
     )
 
     # Verify that the snapshot was actually published.
@@ -517,6 +528,7 @@ def test_published_snapshot_is_recovered_when_job_completion_fails(
     assert completed_job.status == "completed"
     assert completed_job.attempts == 2
     assert completed_job.locked_at is None
+    assert completed_job.claim_token is None
     assert completed_job.last_error is None
     assert completed_job.processed_at is not None
 
@@ -542,3 +554,147 @@ def test_published_snapshot_is_recovered_when_job_completion_fails(
 
     # Both attempts should have encoded the product.
     assert len(embedding_service.encoded_texts) == 2
+
+
+def test_stale_worker_cannot_complete_reclaimed_job(
+    db_session,
+    tenant,
+    product,
+    worker,
+):
+    job = create_sync_job(db_session, tenant.id, product.id)
+
+    claim = worker._claim_next_job(db_session)
+    assert claim is not None
+
+    job_id, original_token = claim
+
+    # Simulate another worker taking ownership.
+    replacement_token = uuid4()
+
+    job = db_session.get(IndexSyncJob, job_id)
+    job.claim_token = replacement_token
+    db_session.commit()
+
+    completed = worker._mark_completed(
+        db_session,
+        job_id,
+        original_token,
+    )
+
+    assert completed is False
+
+    db_session.refresh(job)
+
+    assert job.status == "processing"
+    assert job.claim_token == replacement_token
+
+
+def test_stale_worker_cannot_record_failure_for_reclaimed_job(
+    db_session,
+    tenant,
+    product,
+    worker,
+):
+    job = create_sync_job(db_session, tenant.id, product.id)
+
+    claim = worker._claim_next_job(db_session)
+    assert claim is not None
+
+    job_id, original_token = claim
+
+    # Simulate another worker taking ownership.
+    replacement_token = uuid4()
+
+    job = db_session.get(IndexSyncJob, job_id)
+    job.claim_token = replacement_token
+    db_session.commit()
+
+    recorded = worker._record_failure(
+        db_session,
+        job_id,
+        original_token,
+        RuntimeError("Stale worker failure."),
+    )
+
+    assert recorded is False
+
+    db_session.refresh(job)
+
+    assert job.status == "processing"
+    assert job.claim_token == replacement_token
+    assert job.last_error is None
+
+
+def test_expired_job_at_maximum_attempts_is_permanently_failed(
+    db_session,
+    tenant,
+    product,
+    worker,
+):
+    job = create_sync_job(
+        db_session,
+        tenant.id,
+        product.id,
+        attempts=worker.MAX_ATTEMPTS,
+    )
+
+    job.status = "processing"
+    job.locked_at = (
+        datetime.now(timezone.utc)
+        - worker.LEASE_TIMEOUT
+        - timedelta(seconds=1)
+    )
+    job.claim_token = uuid4()
+
+    db_session.commit()
+
+    processed = worker.process_next_job(db_session)
+
+    assert processed is False
+
+    db_session.refresh(job)
+
+    assert job.status == "failed"
+    assert job.attempts == worker.MAX_ATTEMPTS
+    assert job.locked_at is None
+    assert job.claim_token is None
+    assert job.processed_at is not None
+    assert job.last_error == (
+        "Job lease expired after maximum attempts."
+    )
+
+
+def test_embedding_exception_details_are_not_persisted_or_logged(
+    db_session,
+    tenant,
+    product,
+    index_manager,
+    caplog,
+):
+    secret = "SENSITIVE-EXCEPTION-DETAIL-92841"
+    failing_service = FakeEmbeddingService(
+        should_fail=True,
+        failure_message=f"Database password={secret}",
+    )
+
+    worker = IndexSyncWorker(
+        embedding_service=failing_service,
+        index_manager=index_manager,
+    )
+
+    job = create_sync_job(db_session, tenant.id, product.id)
+
+    with caplog.at_level(logging.DEBUG):
+        assert worker.process_next_job(db_session) is True
+
+    saved_job = get_job(db_session, job.id)
+
+    assert saved_job.status == "pending"
+    assert saved_job.last_error == INDEX_SYNC_FAILURE_MESSAGE
+
+    assert secret not in caplog.text
+    assert "Database password=" not in caplog.text
+    assert "Traceback" not in caplog.text
+    assert "RuntimeError" in caplog.text
+    assert str(job.id) in caplog.text

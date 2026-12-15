@@ -92,6 +92,13 @@ class IndexSyncJob(Base):
         nullable=True,
     )
 
+    # Identifies the worker that currently owns a processing attempt.
+    # A new UUID is assigned whenever a job is claimed or reclaimed.
+    claim_token: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True),
+        nullable=True,
+    )
+
     last_error: Mapped[str | None] = mapped_column(
         Text,
         nullable=True,

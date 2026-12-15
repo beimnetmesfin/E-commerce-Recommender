@@ -101,6 +101,7 @@ def product_payload(external_id="SKU-001"):
 # CREATE PRODUCT
 # --------------------------------------------------
 
+
 def test_create_product_returns_201(
     client,
     two_tenants_api_keys,
@@ -188,6 +189,7 @@ def test_create_product_rejects_tenant_id(
 # --------------------------------------------------
 # LIST PRODUCTS
 # --------------------------------------------------
+
 
 def test_list_products_returns_tenant_products(
     client,
@@ -303,6 +305,7 @@ def test_list_products_rejects_invalid_limit(
 # GET PRODUCT
 # --------------------------------------------------
 
+
 def test_get_product_returns_200(
     client,
     two_tenants_api_keys,
@@ -367,6 +370,7 @@ def test_tenant_cannot_get_another_tenants_product(
 # --------------------------------------------------
 # UPDATE PRODUCT
 # --------------------------------------------------
+
 
 def test_update_product_returns_200(
     client,
@@ -453,9 +457,10 @@ def test_deactivate_product_preserves_historical_events(
 
 def test_tenant_cannot_update_another_tenants_product(
     client,
+    db_session,
     two_tenants_api_keys,
 ):
-    _, raw_key_a, _, raw_key_b = two_tenants_api_keys
+    _, raw_key_a, tenant_b, raw_key_b = two_tenants_api_keys
 
     created = client.post(
         "/api/v1/products/",
@@ -463,7 +468,9 @@ def test_tenant_cannot_update_another_tenants_product(
         json=product_payload(),
     )
 
-    product_id = created.json()["id"]
+    assert created.status_code == 201
+
+    product_id = UUID(created.json()["id"])
 
     response = client.patch(
         f"/api/v1/products/{product_id}",
@@ -472,6 +479,13 @@ def test_tenant_cannot_update_another_tenants_product(
     )
 
     assert response.status_code == 404
+
+    # Verify Tenant B's product was not modified.
+    stored_product = db_session.get(Product, product_id)
+
+    assert stored_product is not None
+    assert stored_product.tenant_id == tenant_b.id
+    assert stored_product.title == "Test Product"
 
 
 def test_update_product_rejects_tenant_id(
@@ -500,6 +514,7 @@ def test_update_product_rejects_tenant_id(
 # --------------------------------------------------
 # DELETE PRODUCT
 # --------------------------------------------------
+
 
 def test_delete_product_returns_204(
     client,
@@ -573,9 +588,10 @@ def test_delete_product_with_recorded_events_returns_409(
 
 def test_tenant_cannot_delete_another_tenants_product(
     client,
+    db_session,
     two_tenants_api_keys,
 ):
-    _, raw_key_a, _, raw_key_b = two_tenants_api_keys
+    _, raw_key_a, tenant_b, raw_key_b = two_tenants_api_keys
 
     created = client.post(
         "/api/v1/products/",
@@ -583,7 +599,9 @@ def test_tenant_cannot_delete_another_tenants_product(
         json=product_payload(),
     )
 
-    product_id = created.json()["id"]
+    assert created.status_code == 201
+
+    product_id = UUID(created.json()["id"])
 
     response = client.delete(
         f"/api/v1/products/{product_id}",
@@ -592,10 +610,18 @@ def test_tenant_cannot_delete_another_tenants_product(
 
     assert response.status_code == 404
 
+    # Verify Tenant B's product was not deleted.
+    stored_product = db_session.get(Product, product_id)
+
+    assert stored_product is not None
+    assert stored_product.tenant_id == tenant_b.id
+    assert stored_product.title == "Test Product"
+
 
 # --------------------------------------------------
 # AUTHENTICATION
 # --------------------------------------------------
+
 
 def test_create_product_without_api_key_returns_401(client):
     response = client.post(
@@ -614,3 +640,252 @@ def test_create_product_with_invalid_api_key_returns_401(client):
     )
 
     assert response.status_code == 401
+
+
+# --------------------------------------------------
+# TENANT CACHE GENERATION
+# --------------------------------------------------
+
+
+def test_product_update_api_increments_only_owning_tenant_generation(
+    client,
+    db_session,
+    two_tenants_api_keys,
+):
+    tenant_a, raw_key_a, tenant_b, _ = two_tenants_api_keys
+
+    # Create a product through the real API.
+    created = client.post(
+        "/api/v1/products/",
+        headers={"X-API-Key": raw_key_a},
+        json=product_payload(),
+    )
+
+    assert created.status_code == 201
+    product_id = created.json()["id"]
+
+    # Capture both tenants' generations after product creation.
+    db_session.refresh(tenant_a)
+    db_session.refresh(tenant_b)
+
+    generation_before = tenant_a.recommendation_cache_generation
+    other_tenant_generation_before = (
+        tenant_b.recommendation_cache_generation
+    )
+
+    # Update the product through the real API.
+    response = client.patch(
+        f"/api/v1/products/{product_id}",
+        headers={"X-API-Key": raw_key_a},
+        json={"price": "250.00"},
+    )
+
+    assert response.status_code == 200
+    assert Decimal(response.json()["price"]) == Decimal("250.00")
+
+    # Verify that only the owning tenant's generation changed.
+    db_session.refresh(tenant_a)
+    db_session.refresh(tenant_b)
+
+    assert (
+        tenant_a.recommendation_cache_generation
+        == generation_before + 1
+    )
+    assert (
+        tenant_b.recommendation_cache_generation
+        == other_tenant_generation_before
+    )
+
+
+def test_product_creation_increments_only_owning_tenant_generation(
+    client,
+    db_session,
+    two_tenants_api_keys,
+):
+    tenant_a, raw_key_a, tenant_b, _ = two_tenants_api_keys
+
+    db_session.refresh(tenant_a)
+    db_session.refresh(tenant_b)
+
+    generation_before = tenant_a.recommendation_cache_generation
+    other_generation_before = tenant_b.recommendation_cache_generation
+
+    response = client.post(
+        "/api/v1/products/",
+        headers={"X-API-Key": raw_key_a},
+        json=product_payload(),
+    )
+
+    assert response.status_code == 201
+
+    db_session.refresh(tenant_a)
+    db_session.refresh(tenant_b)
+
+    assert (
+        tenant_a.recommendation_cache_generation
+        == generation_before + 1
+    )
+    assert (
+        tenant_b.recommendation_cache_generation
+        == other_generation_before
+    )
+
+
+def test_product_deletion_increments_only_owning_tenant_generation(
+    client,
+    db_session,
+    two_tenants_api_keys,
+):
+    tenant_a, raw_key_a, tenant_b, _ = two_tenants_api_keys
+
+    # Create the product first.
+    created = client.post(
+        "/api/v1/products/",
+        headers={"X-API-Key": raw_key_a},
+        json=product_payload(),
+    )
+
+    assert created.status_code == 201
+    product_id = created.json()["id"]
+
+    # Capture generations after product creation.
+    db_session.refresh(tenant_a)
+    db_session.refresh(tenant_b)
+
+    generation_before = tenant_a.recommendation_cache_generation
+    other_generation_before = tenant_b.recommendation_cache_generation
+
+    # Delete the product.
+    response = client.delete(
+        f"/api/v1/products/{product_id}",
+        headers={"X-API-Key": raw_key_a},
+    )
+
+    assert response.status_code == 204
+
+    # Only the owning tenant's generation should increase.
+    db_session.refresh(tenant_a)
+    db_session.refresh(tenant_b)
+
+    assert (
+        tenant_a.recommendation_cache_generation
+        == generation_before + 1
+    )
+    assert (
+        tenant_b.recommendation_cache_generation
+        == other_generation_before
+    )
+
+
+# --------------------------------------------------
+# PRODUCT FIELD-LENGTH API VALIDATION
+# --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("field", "oversized_value"),
+    [
+        ("description", "x" * 10_001),
+        ("image_url", "x" * 2_049),
+    ],
+)
+def test_create_product_rejects_oversized_fields(
+    client,
+    db_session,
+    two_tenants_api_keys,
+    field,
+    oversized_value,
+):
+    _, raw_key_a, _, _ = two_tenants_api_keys
+
+    payload = product_payload()
+    payload[field] = oversized_value
+
+    response = client.post(
+        "/api/v1/products/",
+        headers={"X-API-Key": raw_key_a},
+        json=payload,
+    )
+
+    assert response.status_code == 422
+
+    # An invalid request must not create a product.
+    stored_products = db_session.scalars(
+        select(Product)
+    ).all()
+
+    assert stored_products == []
+
+
+@pytest.mark.parametrize(
+    ("field", "oversized_value"),
+    [
+        ("description", "x" * 10_001),
+        ("image_url", "x" * 2_049),
+    ],
+)
+def test_update_product_rejects_oversized_fields(
+    client,
+    db_session,
+    two_tenants_api_keys,
+    field,
+    oversized_value,
+):
+    _, raw_key_a, _, _ = two_tenants_api_keys
+
+    # Create a valid product first.
+    created = client.post(
+        "/api/v1/products/",
+        headers={"X-API-Key": raw_key_a},
+        json=product_payload(),
+    )
+
+    assert created.status_code == 201
+
+    product_id = UUID(created.json()["id"])
+
+    # Attempt to update it with an oversized field.
+    response = client.patch(
+        f"/api/v1/products/{product_id}",
+        headers={"X-API-Key": raw_key_a},
+        json={field: oversized_value},
+    )
+
+    assert response.status_code == 422
+
+    # The rejected update must not modify the stored product.
+    stored_product = db_session.get(Product, product_id)
+
+    assert stored_product is not None
+    assert stored_product.description == "Test description"
+    assert stored_product.image_url is None
+
+
+def test_validation_response_does_not_echo_submitted_input(
+    client,
+    two_tenants_api_keys,
+):
+    _, raw_key_a, _, _ = two_tenants_api_keys
+
+    sentinel = "VALIDATION_INPUT_SENTINEL"
+    payload = product_payload()
+    payload["external_id"] = sentinel * 10
+
+    response = client.post(
+        "/api/v1/products/",
+        headers={"X-API-Key": raw_key_a},
+        json=payload,
+    )
+
+    assert response.status_code == 422
+
+    data = response.json()
+    assert sentinel not in response.text
+
+    error = data["detail"][0]
+
+    assert error["type"] == "string_too_long"
+    assert error["loc"] == ["body", "external_id"]
+    assert "at most 150 characters" in error["msg"]
+    assert "input" not in error
+    assert error["ctx"]["max_length"] == 150

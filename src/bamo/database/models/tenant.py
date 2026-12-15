@@ -1,11 +1,18 @@
-
-from datetime import datetime, timezone
+from datetime import datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import Boolean, DateTime, String, UniqueConstraint, func
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    DateTime,
+    String,
+    UniqueConstraint,
+    func,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from bamo.database.base import Base
+
 
 class Tenant(Base):
     __tablename__ = "tenants"
@@ -33,6 +40,13 @@ class Tenant(Base):
         Boolean,
         default=True,
         server_default="true",
+        nullable=False,
+    )
+
+    recommendation_cache_generation: Mapped[int] = mapped_column(
+        BigInteger,
+        default=0,
+        server_default="0",
         nullable=False,
     )
 

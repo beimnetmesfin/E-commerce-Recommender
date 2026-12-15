@@ -1,5 +1,4 @@
-
-import json
+﻿import json
 import logging
 import shutil
 from pathlib import Path
@@ -8,6 +7,11 @@ from uuid import UUID
 from sqlalchemy.orm import Session
 
 from bamo.ml.vector_store.index_manager import IndexManager
+from bamo.ml.vector_store.storage_paths import (
+    TenantStoragePaths,
+    UnsafeStoragePathError,
+)
+from bamo.ml.workers.safe_logging import log_safe_exception
 from bamo.ml.workers.tenant_lock import acquire_tenant_lock
 
 logger = logging.getLogger(__name__)
@@ -27,7 +31,9 @@ def cleanup_tenant_generations(
     Safety rules:
     - Preserve the generation referenced by manifest.json.
     - Validate the active snapshot before deleting anything.
-    - Delete only directories named with canonical UUID hex strings.
+    - Delete only canonical UUID generation directories.
+    - Reject redirected tenant and generation directories.
+    - Validate all eligible deletion targets before deleting any.
     - Never delete temporary or unrecognized directories.
     - If the manifest or active snapshot is invalid, delete nothing.
 
@@ -48,14 +54,33 @@ def cleanup_tenant_generations(
     # The caller must keep this transaction open until cleanup ends.
     acquire_tenant_lock(db, tenant_id)
 
-    tenant_dir = index_manager.storage_dir / str(tenant_id)
-    manifest_path = tenant_dir / "manifest.json"
+    storage_paths = TenantStoragePaths(index_manager.storage_dir)
 
-    if not manifest_path.is_file():
+    try:
+        tenant_dir = storage_paths.tenant_directory(tenant_id)
+
+        manifest_path = storage_paths.file_path(
+            tenant_dir,
+            "manifest.json",
+            require_exists=True,
+        )
+
+    except FileNotFoundError:
         logger.warning(
             "Skipping generation cleanup: tenant manifest is missing "
             "for tenant %s.",
             tenant_id,
+        )
+        return []
+
+    except (OSError, UnsafeStoragePathError) as exc:
+        log_safe_exception(
+            logger,
+            logging.ERROR,
+            "Skipping generation cleanup: tenant storage path is unsafe "
+            "for tenant %s.",
+            tenant_id,
+            error=exc,
         )
         return []
 
@@ -82,23 +107,45 @@ def cleanup_tenant_generations(
         active_generation = UUID(generation).hex
 
         if active_generation != generation:
-            raise ValueError("Non-canonical active generation identifier.")
+            raise ValueError(
+                "Non-canonical active generation identifier."
+            )
 
-    except (OSError, ValueError, TypeError, json.JSONDecodeError):
-        logger.exception(
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        log_safe_exception(
+            logger,
+            logging.ERROR,
             "Skipping generation cleanup: tenant manifest is invalid "
             "for tenant %s.",
             tenant_id,
+            error=exc,
         )
         return []
 
-    active_snapshot = tenant_dir / active_generation
+    # Validate the active generation directory without following
+    # symbolic links or Windows junctions.
+    try:
+        active_snapshot = storage_paths.generation_directory(
+            tenant_id,
+            active_generation,
+        )
 
-    if not active_snapshot.is_dir():
-        logger.error(
-            "Skipping generation cleanup: active snapshot is missing "
+        if not active_snapshot.is_dir():
+            logger.error(
+                "Skipping generation cleanup: active snapshot is missing "
+                "for tenant %s.",
+                tenant_id,
+            )
+            return []
+
+    except (OSError, UnsafeStoragePathError) as exc:
+        log_safe_exception(
+            logger,
+            logging.ERROR,
+            "Skipping generation cleanup: active snapshot path is unsafe "
             "for tenant %s.",
             tenant_id,
+            error=exc,
         )
         return []
 
@@ -111,36 +158,109 @@ def cleanup_tenant_generations(
 
     try:
         validation_manager.load_tenant(tenant_id)
-    except Exception:
-        logger.exception(
+
+    except Exception as exc:
+        log_safe_exception(
+            logger,
+            logging.ERROR,
             "Skipping generation cleanup: active snapshot validation "
             "failed for tenant %s.",
             tenant_id,
+            error=exc,
         )
         return []
 
+    # Build a complete deletion plan before deleting anything.
+    # A redirected eligible generation makes cleanup abort entirely.
+    deletion_candidates: list[tuple[str, Path]] = []
+
+    try:
+        for candidate in tenant_dir.iterdir():
+
+            # Ignore redirected paths before checking whether they
+            # represent directories.
+            if storage_paths.is_redirected(candidate):
+                try:
+                    candidate_generation = UUID(candidate.name).hex
+                except (ValueError, TypeError, AttributeError):
+                    continue
+
+                if (
+                    candidate_generation == candidate.name
+                    and candidate_generation != active_generation
+                ):
+                    raise UnsafeStoragePathError(
+                        "Obsolete generation directory is redirected."
+                    )
+
+                continue
+
+            if not candidate.is_dir():
+                continue
+
+            # Temporary and unrecognized directories are preserved.
+            try:
+                candidate_generation = UUID(candidate.name).hex
+            except (ValueError, TypeError, AttributeError):
+                continue
+
+            if (
+                candidate_generation != candidate.name
+                or candidate_generation == active_generation
+            ):
+                continue
+
+            safe_candidate = storage_paths.generation_directory(
+                tenant_id,
+                candidate_generation,
+            )
+
+            deletion_candidates.append(
+                (candidate_generation, safe_candidate)
+            )
+
+    except (OSError, UnsafeStoragePathError) as exc:
+        log_safe_exception(
+            logger,
+            logging.ERROR,
+            "Skipping generation cleanup: an obsolete generation path "
+            "is unsafe for tenant %s.",
+            tenant_id,
+            error=exc,
+        )
+        return []
+
+    # All deletion targets have now been checked.
     deleted_generations = []
 
-    for candidate in tenant_dir.iterdir():
-        if not candidate.is_dir():
-            continue
+    for candidate_generation, candidate_path in deletion_candidates:
 
-        # Only generated UUID-hex directories are eligible.
-        # Temporary and unknown directories are deliberately preserved.
+        # Revalidate immediately before deletion.
         try:
-            candidate_generation = UUID(candidate.name).hex
-        except (ValueError, TypeError, AttributeError):
-            continue
+            safe_candidate = storage_paths.generation_directory(
+                tenant_id,
+                candidate_generation,
+            )
 
-        if (
-            candidate_generation != candidate.name
-            or candidate_generation == active_generation
-        ):
-            continue
+            if safe_candidate != candidate_path:
+                raise UnsafeStoragePathError(
+                    "Generation path changed during cleanup."
+                )
 
-        shutil.rmtree(candidate)
+            shutil.rmtree(safe_candidate)
 
-        deleted_generations.append(candidate)
+        except (OSError, UnsafeStoragePathError) as exc:
+            log_safe_exception(
+                logger,
+                logging.ERROR,
+                "Stopped generation cleanup: deletion target became "
+                "unsafe or could not be deleted for tenant %s.",
+                tenant_id,
+                error=exc,
+            )
+            break
+
+        deleted_generations.append(safe_candidate)
 
         logger.info(
             "Deleted obsolete index generation %s for tenant %s.",

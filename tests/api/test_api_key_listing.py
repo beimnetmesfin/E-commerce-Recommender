@@ -149,7 +149,18 @@ def test_api_key_listing_does_not_expose_secrets(
 
     result = response.json()
 
+    expected_fields = {
+        "id",
+        "name",
+        "key_prefix",
+        "is_active",
+        "created_at",
+        "expires_at",
+        "last_used_at",
+    }
+
     for api_key in result["api_keys"]:
+        assert set(api_key.keys()) == expected_fields
         assert "key_hash" not in api_key
         assert "raw_api_key" not in api_key
 

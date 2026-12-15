@@ -1,12 +1,10 @@
-
-from datetime import datetime, timedelta, timezone
+﻿from datetime import datetime, timedelta, timezone
 
 import pytest
 
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import StaticPool
 
 from bamo.main import app
 from bamo.database.base import Base
@@ -18,13 +16,14 @@ from bamo.core.security import hash_api_key
 
 
 @pytest.fixture
-def db_session():
-    """Create an isolated in-memory SQLite database."""
+def db_session(tmp_path):
+    """Create an isolated file-backed SQLite database."""
+
+    database_path = tmp_path / "authentication_test.db"
 
     engine = create_engine(
-        "sqlite://",
+        f"sqlite:///{database_path}",
         connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
     )
 
     Base.metadata.create_all(bind=engine)
@@ -237,10 +236,11 @@ def test_valid_api_key_updates_last_used_at(
     tenant_api_key,
 ):
     _, raw_api_key = tenant_api_key
+    key_hash = hash_api_key(raw_api_key)
 
     api_key_record = db_session.scalar(
         select(APIKey).where(
-            APIKey.key_hash == hash_api_key(raw_api_key)
+            APIKey.key_hash == key_hash
         )
     )
 
@@ -253,9 +253,22 @@ def test_valid_api_key_updates_last_used_at(
 
     assert response.status_code == 200
 
-    db_session.refresh(api_key_record)
+    # Verify persistence using a genuinely separate session.
+    VerificationSessionLocal = sessionmaker(
+        bind=db_session.get_bind(),
+        autoflush=False,
+        expire_on_commit=False,
+    )
 
-    assert api_key_record.last_used_at is not None
+    with VerificationSessionLocal() as verification_session:
+        persisted_api_key = verification_session.scalar(
+            select(APIKey).where(
+                APIKey.key_hash == key_hash
+            )
+        )
+
+        assert persisted_api_key is not None
+        assert persisted_api_key.last_used_at is not None
 
 
 def test_each_api_key_identifies_its_own_tenant(
@@ -292,3 +305,66 @@ def test_each_api_key_identifies_its_own_tenant(
 
     # The two tenants must remain distinct.
     assert data_a["tenant_id"] != data_b["tenant_id"]
+
+
+@pytest.mark.parametrize(
+    "failure_reason",
+    ["invalid", "expired", "revoked", "inactive_tenant"],
+)
+def test_failed_authentication_does_not_update_last_used_at(
+    failure_reason,
+    client,
+    db_session,
+    tenant_api_key,
+):
+    tenant, raw_api_key = tenant_api_key
+    key_hash = hash_api_key(raw_api_key)
+
+    api_key_record = db_session.scalar(
+        select(APIKey).where(APIKey.key_hash == key_hash)
+    )
+
+    # Use an existing timestamp so we can verify that failed
+    # authentication does not change it.
+    original_last_used_at = datetime(
+        2020, 1, 1, tzinfo=timezone.utc
+    )
+
+    api_key_record.last_used_at = original_last_used_at
+
+    submitted_key = raw_api_key
+
+    if failure_reason == "invalid":
+        submitted_key = "invalid-api-key"
+
+    elif failure_reason == "expired":
+        api_key_record.expires_at = (
+            datetime.now(timezone.utc) - timedelta(days=1)
+        )
+
+    elif failure_reason == "revoked":
+        api_key_record.is_active = False
+
+    elif failure_reason == "inactive_tenant":
+        tenant.is_active = False
+
+    db_session.commit()
+
+    # Capture the actual database representation. SQLite may
+    # return timezone-naive datetimes for timezone-aware columns.
+    db_session.refresh(api_key_record)
+    persisted_original_timestamp = api_key_record.last_used_at
+
+    response = client.get(
+        "/api/v1/auth/me",
+        headers={"X-API-Key": submitted_key},
+    )
+
+    assert response.status_code == 401
+
+    db_session.refresh(api_key_record)
+
+    assert (
+        api_key_record.last_used_at
+        == persisted_original_timestamp
+    )

@@ -1,10 +1,12 @@
-
 from typing import Any
 from uuid import UUID
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from bamo.caching.generation import (
+    bump_recommendation_cache_generation,
+)
 from bamo.catalog.repository import (
     create_product as repository_create_product,
     get_product_by_id,
@@ -36,12 +38,7 @@ def _enqueue_index_sync(
     tenant_id: UUID,
     product_id: UUID,
 ) -> None:
-    """
-    Add a product synchronization job to the current transaction.
-
-    The job intentionally stores no product foreign key so that
-    deletion jobs survive product deletion.
-    """
+    """Add a product synchronization job to the current transaction."""
 
     job = IndexSyncJob(
         tenant_id=tenant_id,
@@ -84,6 +81,11 @@ def create_product(
             product_id=product.id,
         )
 
+        bump_recommendation_cache_generation(
+            db=db,
+            tenant_id=tenant_id,
+        )
+
         db.commit()
         db.refresh(product)
 
@@ -92,7 +94,6 @@ def create_product(
     except IntegrityError as exc:
         db.rollback()
 
-        # Handle a concurrent request creating the same external ID.
         existing_product = get_product_by_external_id(
             db=db,
             tenant_id=tenant_id,
@@ -176,6 +177,11 @@ def update_product(
             product_id=product.id,
         )
 
+        bump_recommendation_cache_generation(
+            db=db,
+            tenant_id=tenant_id,
+        )
+
         db.commit()
         db.refresh(product)
 
@@ -222,11 +228,15 @@ def delete_product(
         if not deleted:
             raise ProductNotFoundError("Product not found.")
 
-        # This job has no product foreign key, so it survives deletion.
         _enqueue_index_sync(
             db=db,
             tenant_id=tenant_id,
             product_id=product_id,
+        )
+
+        bump_recommendation_cache_generation(
+            db=db,
+            tenant_id=tenant_id,
         )
 
         db.commit()
@@ -234,8 +244,6 @@ def delete_product(
     except IntegrityError as exc:
         db.rollback()
 
-        # The database RESTRICT constraint protects against a concurrent
-        # event being recorded after the initial application-level check.
         if product_has_events(
             db=db,
             tenant_id=tenant_id,

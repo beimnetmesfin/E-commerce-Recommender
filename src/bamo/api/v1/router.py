@@ -25,6 +25,10 @@ from bamo.api.v1.events import (
 from bamo.api.v1.recommendations import (
     router as recommendations_router,
 )
+from bamo.api.v1.orders import (
+    router as orders_router,
+)
+
 
 api_router = APIRouter(prefix="/api/v1")
 
@@ -36,3 +40,4 @@ api_router.include_router(products_router)
 api_router.include_router(customers_router)
 api_router.include_router(events_router)
 api_router.include_router(recommendations_router)
+api_router.include_router(orders_router)

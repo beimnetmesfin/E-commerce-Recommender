@@ -1,28 +1,62 @@
 
+from collections.abc import Sequence
 from uuid import UUID
 
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from bamo.database.models.product import Product
-from bamo.database.session import get_session_factory
+from bamo.ml.user_profiles.builder import UserProfileBuilder
 from bamo.ml.workers.runtime import get_tenant_index_builder
-from bamo.ml.workers.tenant_lock import acquire_tenant_lock
 
-
-class RecommendationIndexNotReadyError(Exception):
-    """Raised when a tenant has no published product index."""
+from bamo.recommendation.business_rules.context import (
+    RecommendationContext,
+)
+from bamo.recommendation.business_rules.policies import (
+    RecommendationPolicy,
+)
+from bamo.recommendation.candidate_generation.candidate import (
+    RecommendationCandidate,
+)
+from bamo.recommendation.candidate_generation.service import (
+    CandidateGenerationService,
+)
+from bamo.recommendation.candidate_generation.sources.semantic import (
+    RecommendationIndexNotReadyError,
+    SemanticCandidateSource,
+)
+from bamo.recommendation.candidate_generation.sources.similar_products import (
+    RecommendationProductNotFoundError,
+    SimilarProductSource,
+)
+from bamo.recommendation.candidate_generation.sources.trending import (
+    TrendingCandidateSource,
+)
+from bamo.recommendation.candidate_generation.sources.personalized import (
+    PersonalizedCandidateSource,
+)
+from bamo.recommendation.candidate_generation.sources.frequently_bought_together import (
+    FrequentlyBoughtTogetherCandidateSource,
+)
+from bamo.recommendation.candidate_generation.sources.cold_start import (
+    ColdStartCandidateSource,
+)
+from bamo.recommendation.orchestration import (
+    RecommendationOrchestrator,
+)
+from bamo.recommendation.orchestration.schemas import (
+    RecommendationOrchestrationResult,
+)
 
 
 class RecommendationService:
     """
-    Retrieve semantically relevant product candidates for one tenant.
+    Public recommendation service.
 
-    Candidate retrieval uses the tenant's FAISS index, then verifies
-    every candidate against the tenant-scoped product database.
+    Coordinates candidate generation and recommendation orchestration.
 
-    Search expands adaptively when inactive or deleted products leave
-    fewer valid candidates than the requested limit.
+    Existing tuple-based retrieval methods remain compatible.
+    Metadata-aware retrieval methods preserve candidate provenance.
+    Orchestration applies shared business rules, strategy-specific
+    ranking, fusion, deduplication, and category diversity.
     """
 
     def __init__(
@@ -30,80 +64,70 @@ class RecommendationService:
         embedding_service,
         index_manager,
         session_factory=None,
+        trending_repository=None,
+        trending_clock=None,
+        profile_builder=None,
+        fbbt_repository=None,
+        cold_start_catalog_repository=None,
+        orchestrator=None,
     ):
-        if embedding_service.dimension != index_manager.dimension:
-            raise ValueError(
-                "Embedding service dimension does not match "
-                "the index manager dimension."
+        semantic_source = SemanticCandidateSource(
+            embedding_service=embedding_service,
+            index_manager=index_manager,
+            session_factory=session_factory,
+        )
+
+        similar_product_source = SimilarProductSource(
+            semantic_source=semantic_source,
+        )
+
+        trending_source = TrendingCandidateSource(
+            repository=trending_repository,
+            clock=trending_clock,
+        )
+
+        if profile_builder is None:
+            profile_builder = UserProfileBuilder(
+                embedding_service=embedding_service,
             )
 
-        self.embedding_service = embedding_service
-        self.index_manager = index_manager
-        self.session_factory = (
-            session_factory or get_session_factory
+        personalized_source = PersonalizedCandidateSource(
+            profile_builder=profile_builder,
+            semantic_source=semantic_source,
         )
 
-    def _refresh_tenant_index(self, tenant_id: UUID) -> None:
-        """
-        Refresh the in-memory index under the tenant advisory lock.
-
-        A separate short-lived database session ensures that the API
-        request's database transaction does not retain this lock.
-        """
-
-        try:
-            with self.session_factory() as refresh_db:
-                acquire_tenant_lock(refresh_db, tenant_id)
-
-                self.index_manager.refresh_tenant(tenant_id)
-
-                refresh_db.commit()
-
-        except FileNotFoundError as exc:
-            raise RecommendationIndexNotReadyError(
-                "The tenant does not have a published product index."
-            ) from exc
-
-    def _get_active_candidates(
-        self,
-        db: Session,
-        tenant_id: UUID,
-        ranked_candidates: list[tuple[UUID, float]],
-    ) -> list[tuple[Product, float]]:
-        """Verify candidate IDs against active products for one tenant."""
-
-        if not ranked_candidates:
-            return []
-
-        candidate_ids = [
-            product_id
-            for product_id, _ in ranked_candidates
-        ]
-
-        statement = select(Product).where(
-            Product.tenant_id == tenant_id,
-            Product.id.in_(candidate_ids),
-            Product.is_active.is_(True),
+        frequently_bought_together_source = (
+            FrequentlyBoughtTogetherCandidateSource(
+                repository=fbbt_repository,
+            )
         )
 
-        products = db.scalars(statement).all()
+        cold_start_source = ColdStartCandidateSource(
+            trending_source=trending_source,
+            catalog_repository=cold_start_catalog_repository,
+        )
 
-        products_by_id = {
-            product.id: product
-            for product in products
-        }
+        self.candidate_generation_service = CandidateGenerationService(
+            semantic_source=semantic_source,
+            similar_product_source=similar_product_source,
+            trending_source=trending_source,
+            personalized_source=personalized_source,
+            frequently_bought_together_source=(
+                frequently_bought_together_source
+            ),
+            cold_start_source=cold_start_source,
+        )
 
-        # SQL IN queries do not guarantee ordering.
-        # Reconstruct the original FAISS ranking explicitly.
-        verified_results = []
+        # Keep orchestration injectable for isolated tests and configuration.
+        self.orchestrator = (
+            orchestrator
+            if orchestrator is not None
+            else RecommendationOrchestrator()
+        )
 
-        for product_id, score in ranked_candidates:
-            product = products_by_id.get(product_id)
-
-            if product is not None:
-                verified_results.append((product, score))
-
-        return verified_results
+    # ---------------------------------------------------------
+    # Existing tuple-returning public methods. Keep compatible.
+    # ---------------------------------------------------------
 
     def retrieve_candidates(
         self,
@@ -111,91 +135,222 @@ class RecommendationService:
         tenant_id: UUID,
         query: str,
         limit: int = 10,
-    ) -> list[tuple[Product, float]]:
-        """
-        Retrieve ranked, active product candidates for a tenant.
-
-        Expands FAISS retrieval when database filtering leaves too few
-        valid candidates.
-
-        Returns:
-            Ordered (Product, similarity_score) pairs.
-        """
-
-        if not isinstance(tenant_id, UUID):
-            try:
-                tenant_id = UUID(str(tenant_id))
-            except (ValueError, TypeError, AttributeError) as exc:
-                raise ValueError("Invalid tenant ID.") from exc
-
-        if not isinstance(query, str) or not query.strip():
-            raise ValueError("Query must not be empty.")
-
-        if (
-            not isinstance(limit, int)
-            or isinstance(limit, bool)
-            or not 1 <= limit <= 100
-        ):
-            raise ValueError("Limit must be between 1 and 100.")
-
-        query_embedding = self.embedding_service.encode(
-            [query.strip()],
-            batch_size=1,
+    ):
+        return self.candidate_generation_service.generate_candidates(
+            db=db,
+            tenant_id=tenant_id,
+            query=query,
+            limit=limit,
         )
 
-        self._refresh_tenant_index(tenant_id)
-
-        indexed_count = self.index_manager.get_product_count(
-            tenant_id
+    def retrieve_similar_products(
+        self,
+        db: Session,
+        tenant_id: UUID,
+        product_id: UUID,
+        limit: int = 10,
+    ):
+        return self.candidate_generation_service.generate_similar_products(
+            db=db,
+            tenant_id=tenant_id,
+            product_id=product_id,
+            limit=limit,
         )
 
-        if indexed_count == 0:
-            return []
+    def retrieve_trending_products(
+        self,
+        db: Session,
+        tenant_id: UUID,
+        limit: int = 10,
+    ):
+        return self.candidate_generation_service.generate_trending_products(
+            db=db,
+            tenant_id=tenant_id,
+            limit=limit,
+        )
 
-        # Never request more candidates than the tenant has indexed.
-        search_limit = min(limit, indexed_count)
-
-        while True:
-            search_results = self.index_manager.search(
-                tenant_id=tenant_id,
-                query_embeddings=query_embedding,
-                k=search_limit,
-            )
-
-            if not search_results or not search_results[0]:
-                return []
-
-            ranked_candidates = search_results[0]
-
-            verified_results = self._get_active_candidates(
+    def retrieve_personalized_products(
+        self,
+        db: Session,
+        tenant_id: UUID,
+        customer_id: UUID,
+        limit: int = 10,
+    ):
+        return (
+            self.candidate_generation_service
+            .generate_personalized_products(
                 db=db,
                 tenant_id=tenant_id,
-                ranked_candidates=ranked_candidates,
+                customer_id=customer_id,
+                limit=limit,
             )
+        )
 
-            if len(verified_results) >= limit:
-                return verified_results[:limit]
-
-            # FAISS returned fewer results than requested. There are
-            # no additional candidates available from this search.
-            if len(ranked_candidates) < search_limit:
-                return verified_results
-
-            # The complete index has already been searched.
-            if search_limit >= indexed_count:
-                return verified_results
-
-            # Expand the candidate pool, without exceeding index size.
-            search_limit = min(
-                search_limit * 2,
-                indexed_count,
+    def retrieve_frequently_bought_together(
+        self,
+        db: Session,
+        tenant_id: UUID,
+        product_id: UUID,
+        limit: int = 10,
+        min_support: int = 2,
+    ):
+        return (
+            self.candidate_generation_service
+            .generate_frequently_bought_together(
+                db=db,
+                tenant_id=tenant_id,
+                product_id=product_id,
+                limit=limit,
+                min_support=min_support,
             )
+        )
+
+    def retrieve_cold_start_products(
+        self,
+        db: Session,
+        tenant_id: UUID,
+        limit: int = 10,
+    ):
+        return (
+            self.candidate_generation_service
+            .generate_cold_start_products(
+                db=db,
+                tenant_id=tenant_id,
+                limit=limit,
+            )
+        )
+
+    # ---------------------------------------------------------
+    # Metadata-aware candidate retrieval methods.
+    # ---------------------------------------------------------
+
+    def retrieve_candidates_with_metadata(
+        self,
+        db: Session,
+        tenant_id: UUID,
+        query: str,
+        limit: int = 10,
+    ) -> list[RecommendationCandidate]:
+        return (
+            self.candidate_generation_service
+            .generate_candidates_with_metadata(
+                db=db,
+                tenant_id=tenant_id,
+                query=query,
+                limit=limit,
+            )
+        )
+
+    def retrieve_similar_products_with_metadata(
+        self,
+        db: Session,
+        tenant_id: UUID,
+        product_id: UUID,
+        limit: int = 10,
+    ) -> list[RecommendationCandidate]:
+        return (
+            self.candidate_generation_service
+            .generate_similar_products_with_metadata(
+                db=db,
+                tenant_id=tenant_id,
+                product_id=product_id,
+                limit=limit,
+            )
+        )
+
+    def retrieve_trending_products_with_metadata(
+        self,
+        db: Session,
+        tenant_id: UUID,
+        limit: int = 10,
+    ) -> list[RecommendationCandidate]:
+        return (
+            self.candidate_generation_service
+            .generate_trending_products_with_metadata(
+                db=db,
+                tenant_id=tenant_id,
+                limit=limit,
+            )
+        )
+
+    def retrieve_personalized_products_with_metadata(
+        self,
+        db: Session,
+        tenant_id: UUID,
+        customer_id: UUID,
+        limit: int = 10,
+    ) -> list[RecommendationCandidate]:
+        return (
+            self.candidate_generation_service
+            .generate_personalized_products_with_metadata(
+                db=db,
+                tenant_id=tenant_id,
+                customer_id=customer_id,
+                limit=limit,
+            )
+        )
+
+    def retrieve_frequently_bought_together_with_metadata(
+        self,
+        db: Session,
+        tenant_id: UUID,
+        product_id: UUID,
+        limit: int = 10,
+        min_support: int = 2,
+    ) -> list[RecommendationCandidate]:
+        return (
+            self.candidate_generation_service
+            .generate_frequently_bought_together_with_metadata(
+                db=db,
+                tenant_id=tenant_id,
+                product_id=product_id,
+                limit=limit,
+                min_support=min_support,
+            )
+        )
+
+    def retrieve_cold_start_products_with_metadata(
+        self,
+        db: Session,
+        tenant_id: UUID,
+        limit: int = 10,
+    ) -> list[RecommendationCandidate]:
+        return (
+            self.candidate_generation_service
+            .generate_cold_start_products_with_metadata(
+                db=db,
+                tenant_id=tenant_id,
+                limit=limit,
+            )
+        )
+
+    # ---------------------------------------------------------
+    # Recommendation orchestration.
+    # ---------------------------------------------------------
+
+    def orchestrate_candidates(
+        self,
+        candidates: Sequence[RecommendationCandidate],
+        context: RecommendationContext,
+        policy: RecommendationPolicy | None = None,
+    ) -> RecommendationOrchestrationResult:
+        """
+        Apply the complete recommendation pipeline to generated candidates.
+
+        The caller chooses which strategies to run and supplies their
+        metadata-aware candidates. This method does not silently invoke
+        unrelated strategies or generate synthetic fallback candidates.
+        """
+
+        return self.orchestrator.orchestrate(
+            candidates=candidates,
+            context=context,
+            policy=policy,
+        )
 
 
 def get_recommendation_service() -> RecommendationService:
-    """
-    Return a service using the shared API-process ML dependencies.
-    """
+    """Create the recommendation service using the shared index builder."""
 
     builder = get_tenant_index_builder()
 

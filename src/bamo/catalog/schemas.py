@@ -12,6 +12,10 @@ from pydantic import (
 )
 
 
+MAX_PRODUCT_DESCRIPTION_LENGTH = 10_000
+MAX_PRODUCT_IMAGE_URL_LENGTH = 2_048
+
+
 class ProductCreateRequest(BaseModel):
     """Data required to create a product."""
 
@@ -27,7 +31,10 @@ class ProductCreateRequest(BaseModel):
         max_length=255,
     )
 
-    description: str | None = None
+    description: str | None = Field(
+        default=None,
+        max_length=MAX_PRODUCT_DESCRIPTION_LENGTH,
+    )
 
     category: str | None = Field(
         default=None,
@@ -56,7 +63,10 @@ class ProductCreateRequest(BaseModel):
         ge=0,
     )
 
-    image_url: str | None = None
+    image_url: str | None = Field(
+        default=None,
+        max_length=MAX_PRODUCT_IMAGE_URL_LENGTH,
+    )
 
     is_active: bool = True
 
@@ -90,7 +100,10 @@ class ProductUpdateRequest(BaseModel):
         max_length=255,
     )
 
-    description: str | None = None
+    description: str | None = Field(
+        default=None,
+        max_length=MAX_PRODUCT_DESCRIPTION_LENGTH,
+    )
 
     category: str | None = Field(
         default=None,
@@ -121,7 +134,10 @@ class ProductUpdateRequest(BaseModel):
         ge=0,
     )
 
-    image_url: str | None = None
+    image_url: str | None = Field(
+        default=None,
+        max_length=MAX_PRODUCT_IMAGE_URL_LENGTH,
+    )
 
     is_active: bool | None = None
 

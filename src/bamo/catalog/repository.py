@@ -199,3 +199,70 @@ def count_products(
     )
 
     return db.scalar(statement) or 0
+
+
+def list_active_products(
+    db: Session,
+    tenant_id: UUID,
+    limit: int = 50,
+    offset: int = 0,
+    exclude_product_ids: set[UUID] | None = None,
+) -> list[Product]:
+    """
+    Return active products belonging to a specific tenant.
+
+    Products are ordered by creation time descending,
+    then product ID ascending for deterministic results.
+
+    Optionally exclude products already returned by another
+    candidate-generation source.
+    """
+
+    if not isinstance(tenant_id, UUID):
+        raise ValueError("Invalid tenant ID.")
+
+    if (
+        isinstance(limit, bool)
+        or not isinstance(limit, int)
+        or not 1 <= limit <= 100
+    ):
+        raise ValueError("Limit must be between 1 and 100.")
+
+    if (
+        isinstance(offset, bool)
+        or not isinstance(offset, int)
+        or offset < 0
+    ):
+        raise ValueError("Offset must be a non-negative integer.")
+
+    if exclude_product_ids is not None:
+        if not isinstance(exclude_product_ids, set):
+            raise ValueError("Excluded product IDs must be a set.")
+
+        if any(
+            not isinstance(product_id, UUID)
+            for product_id in exclude_product_ids
+        ):
+            raise ValueError("Invalid excluded product ID.")
+
+    statement = select(Product).where(
+        Product.tenant_id == tenant_id,
+        Product.is_active.is_(True),
+    )
+
+    if exclude_product_ids:
+        statement = statement.where(
+            Product.id.not_in(exclude_product_ids)
+        )
+
+    statement = (
+        statement
+        .order_by(
+            Product.created_at.desc(),
+            Product.id.asc(),
+        )
+        .limit(limit)
+        .offset(offset)
+    )
+
+    return list(db.scalars(statement).all())

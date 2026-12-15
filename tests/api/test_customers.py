@@ -1,4 +1,6 @@
 
+from uuid import UUID
+
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
@@ -397,9 +399,10 @@ def test_update_customer_returns_200(
 
 def test_tenant_cannot_update_another_tenants_customer(
     client,
+    db_session,
     two_tenants_api_keys,
 ):
-    _, raw_key_a, _, raw_key_b = two_tenants_api_keys
+    _, raw_key_a, tenant_b, raw_key_b = two_tenants_api_keys
 
     created = client.post(
         "/api/v1/customers/",
@@ -407,7 +410,9 @@ def test_tenant_cannot_update_another_tenants_customer(
         json=customer_payload(),
     )
 
-    customer_id = created.json()["id"]
+    assert created.status_code == 201
+
+    customer_id = UUID(created.json()["id"])
 
     response = client.patch(
         f"/api/v1/customers/{customer_id}",
@@ -416,6 +421,13 @@ def test_tenant_cannot_update_another_tenants_customer(
     )
 
     assert response.status_code == 404
+
+    # Verify Tenant B's customer was not modified.
+    stored_customer = db_session.get(Customer, customer_id)
+
+    assert stored_customer is not None
+    assert stored_customer.tenant_id == tenant_b.id
+    assert stored_customer.display_name == "Test Customer"
 
 
 def test_update_customer_rejects_tenant_id(
@@ -493,9 +505,10 @@ def test_delete_customer_returns_204(
 
 def test_tenant_cannot_delete_another_tenants_customer(
     client,
+    db_session,
     two_tenants_api_keys,
 ):
-    _, raw_key_a, _, raw_key_b = two_tenants_api_keys
+    _, raw_key_a, tenant_b, raw_key_b = two_tenants_api_keys
 
     created = client.post(
         "/api/v1/customers/",
@@ -503,7 +516,9 @@ def test_tenant_cannot_delete_another_tenants_customer(
         json=customer_payload(),
     )
 
-    customer_id = created.json()["id"]
+    assert created.status_code == 201
+
+    customer_id = UUID(created.json()["id"])
 
     response = client.delete(
         f"/api/v1/customers/{customer_id}",
@@ -511,6 +526,13 @@ def test_tenant_cannot_delete_another_tenants_customer(
     )
 
     assert response.status_code == 404
+
+    # Verify Tenant B's customer was not deleted.
+    stored_customer = db_session.get(Customer, customer_id)
+
+    assert stored_customer is not None
+    assert stored_customer.tenant_id == tenant_b.id
+    assert stored_customer.display_name == "Test Customer"
 
 
 # --------------------------------------------------
@@ -534,3 +556,373 @@ def test_create_customer_with_invalid_api_key_returns_401(client):
     )
 
     assert response.status_code == 401
+
+
+def test_customer_active_status_update_increments_only_owning_tenant_generation(
+    client,
+    db_session,
+    two_tenants_api_keys,
+):
+    tenant_a, raw_key_a, tenant_b, _ = two_tenants_api_keys
+
+    created = client.post(
+        "/api/v1/customers/",
+        headers={"X-API-Key": raw_key_a},
+        json=customer_payload(),
+    )
+
+    assert created.status_code == 201
+    customer_id = created.json()["id"]
+
+    db_session.refresh(tenant_a)
+    db_session.refresh(tenant_b)
+
+    generation_before = tenant_a.recommendation_cache_generation
+    other_generation_before = tenant_b.recommendation_cache_generation
+
+    response = client.patch(
+        f"/api/v1/customers/{customer_id}",
+        headers={"X-API-Key": raw_key_a},
+        json={"is_active": False},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["is_active"] is False
+
+    db_session.refresh(tenant_a)
+    db_session.refresh(tenant_b)
+
+    assert (
+        tenant_a.recommendation_cache_generation
+        == generation_before + 1
+    )
+    assert (
+        tenant_b.recommendation_cache_generation
+        == other_generation_before
+    )
+
+
+def test_customer_profile_update_does_not_increment_cache_generation(
+    client,
+    db_session,
+    two_tenants_api_keys,
+):
+    tenant_a, raw_key_a, _, _ = two_tenants_api_keys
+
+    created = client.post(
+        "/api/v1/customers/",
+        headers={"X-API-Key": raw_key_a},
+        json=customer_payload(),
+    )
+
+    assert created.status_code == 201
+    customer_id = created.json()["id"]
+
+    db_session.refresh(tenant_a)
+    generation_before = tenant_a.recommendation_cache_generation
+
+    response = client.patch(
+        f"/api/v1/customers/{customer_id}",
+        headers={"X-API-Key": raw_key_a},
+        json={"display_name": "Updated Customer"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["display_name"] == "Updated Customer"
+
+    db_session.refresh(tenant_a)
+
+    assert (
+        tenant_a.recommendation_cache_generation
+        == generation_before
+    )
+
+
+def test_customer_unchanged_active_status_does_not_increment_cache_generation(
+    client,
+    db_session,
+    two_tenants_api_keys,
+):
+    tenant_a, raw_key_a, _, _ = two_tenants_api_keys
+
+    created = client.post(
+        "/api/v1/customers/",
+        headers={"X-API-Key": raw_key_a},
+        json=customer_payload(),
+    )
+
+    assert created.status_code == 201
+    customer_id = created.json()["id"]
+
+    db_session.refresh(tenant_a)
+    generation_before = tenant_a.recommendation_cache_generation
+
+    response = client.patch(
+        f"/api/v1/customers/{customer_id}",
+        headers={"X-API-Key": raw_key_a},
+        json={"is_active": True},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["is_active"] is True
+
+    db_session.refresh(tenant_a)
+
+    assert (
+        tenant_a.recommendation_cache_generation
+        == generation_before
+    )
+
+
+# --------------------------------------------------
+# CUSTOMER FIELD-LENGTH VALIDATION
+# --------------------------------------------------
+
+def test_create_customer_accepts_maximum_field_lengths(
+    client,
+    two_tenants_api_keys,
+):
+    _, raw_key_a, _, _ = two_tenants_api_keys
+
+    payload = customer_payload("X" * 150)
+    payload["email"] = ("a" * 308) + "@example.com"
+    payload["display_name"] = "D" * 255
+
+    response = client.post(
+        "/api/v1/customers/",
+        headers={"X-API-Key": raw_key_a},
+        json=payload,
+    )
+
+    assert response.status_code == 201
+    assert response.json()["external_id"] == "X" * 150
+    assert len(response.json()["email"]) == 320
+    assert len(response.json()["display_name"]) == 255
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        pytest.param("external_id", "X" * 151, id="external-id-151"),
+        pytest.param("email", "a" * 321, id="email-321"),
+        pytest.param("display_name", "D" * 256, id="display-name-256"),
+    ],
+)
+def test_create_customer_rejects_oversized_fields(
+    client,
+    db_session,
+    two_tenants_api_keys,
+    field,
+    value,
+):
+    _, raw_key_a, _, _ = two_tenants_api_keys
+
+    payload = customer_payload()
+    payload[field] = value
+
+    response = client.post(
+        "/api/v1/customers/",
+        headers={"X-API-Key": raw_key_a},
+        json=payload,
+    )
+
+    assert response.status_code == 422
+    assert db_session.query(Customer).count() == 0
+
+
+def test_update_customer_accepts_maximum_optional_field_lengths(
+    client,
+    two_tenants_api_keys,
+):
+    _, raw_key_a, _, _ = two_tenants_api_keys
+
+    created = client.post(
+        "/api/v1/customers/",
+        headers={"X-API-Key": raw_key_a},
+        json=customer_payload(),
+    )
+
+    assert created.status_code == 201
+
+    customer_id = created.json()["id"]
+
+    response = client.patch(
+        f"/api/v1/customers/{customer_id}",
+        headers={"X-API-Key": raw_key_a},
+        json={
+            "email": ("a" * 308) + "@example.com",
+            "display_name": "D" * 255,
+        },
+    )
+
+    assert response.status_code == 200
+    assert len(response.json()["email"]) == 320
+    assert len(response.json()["display_name"]) == 255
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        pytest.param("email", "a" * 321, id="email-321"),
+        pytest.param("display_name", "D" * 256, id="display-name-256"),
+    ],
+)
+def test_update_customer_rejects_oversized_fields_without_modifying_customer(
+    client,
+    db_session,
+    two_tenants_api_keys,
+    field,
+    value,
+):
+    _, raw_key_a, _, _ = two_tenants_api_keys
+
+    created = client.post(
+        "/api/v1/customers/",
+        headers={"X-API-Key": raw_key_a},
+        json=customer_payload(),
+    )
+
+    assert created.status_code == 201
+
+    customer_id = UUID(created.json()["id"])
+
+    response = client.patch(
+        f"/api/v1/customers/{customer_id}",
+        headers={"X-API-Key": raw_key_a},
+        json={field: value},
+    )
+
+    assert response.status_code == 422
+
+    stored_customer = db_session.get(Customer, customer_id)
+
+    assert stored_customer is not None
+    assert stored_customer.email == "customer@example.com"
+    assert stored_customer.display_name == "Test Customer"
+
+
+# --------------------------------------------------
+# CUSTOMER FIELD-LENGTH VALIDATION
+# --------------------------------------------------
+
+def test_create_customer_accepts_maximum_field_lengths(
+    client,
+    two_tenants_api_keys,
+):
+    _, raw_key_a, _, _ = two_tenants_api_keys
+
+    payload = customer_payload("X" * 150)
+    payload["email"] = ("a" * 308) + "@example.com"
+    payload["display_name"] = "D" * 255
+
+    response = client.post(
+        "/api/v1/customers/",
+        headers={"X-API-Key": raw_key_a},
+        json=payload,
+    )
+
+    assert response.status_code == 201
+    assert response.json()["external_id"] == "X" * 150
+    assert len(response.json()["email"]) == 320
+    assert len(response.json()["display_name"]) == 255
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        pytest.param("external_id", "X" * 151, id="external-id-151"),
+        pytest.param("email", "a" * 321, id="email-321"),
+        pytest.param("display_name", "D" * 256, id="display-name-256"),
+    ],
+)
+def test_create_customer_rejects_oversized_fields(
+    client,
+    db_session,
+    two_tenants_api_keys,
+    field,
+    value,
+):
+    _, raw_key_a, _, _ = two_tenants_api_keys
+
+    payload = customer_payload()
+    payload[field] = value
+
+    response = client.post(
+        "/api/v1/customers/",
+        headers={"X-API-Key": raw_key_a},
+        json=payload,
+    )
+
+    assert response.status_code == 422
+    assert db_session.query(Customer).count() == 0
+
+
+def test_update_customer_accepts_maximum_optional_field_lengths(
+    client,
+    two_tenants_api_keys,
+):
+    _, raw_key_a, _, _ = two_tenants_api_keys
+
+    created = client.post(
+        "/api/v1/customers/",
+        headers={"X-API-Key": raw_key_a},
+        json=customer_payload(),
+    )
+
+    assert created.status_code == 201
+
+    customer_id = created.json()["id"]
+
+    response = client.patch(
+        f"/api/v1/customers/{customer_id}",
+        headers={"X-API-Key": raw_key_a},
+        json={
+            "email": ("a" * 308) + "@example.com",
+            "display_name": "D" * 255,
+        },
+    )
+
+    assert response.status_code == 200
+    assert len(response.json()["email"]) == 320
+    assert len(response.json()["display_name"]) == 255
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        pytest.param("email", "a" * 321, id="email-321"),
+        pytest.param("display_name", "D" * 256, id="display-name-256"),
+    ],
+)
+def test_update_customer_rejects_oversized_fields_without_modifying_customer(
+    client,
+    db_session,
+    two_tenants_api_keys,
+    field,
+    value,
+):
+    _, raw_key_a, _, _ = two_tenants_api_keys
+
+    created = client.post(
+        "/api/v1/customers/",
+        headers={"X-API-Key": raw_key_a},
+        json=customer_payload(),
+    )
+
+    assert created.status_code == 201
+
+    customer_id = UUID(created.json()["id"])
+
+    response = client.patch(
+        f"/api/v1/customers/{customer_id}",
+        headers={"X-API-Key": raw_key_a},
+        json={field: value},
+    )
+
+    assert response.status_code == 422
+
+    stored_customer = db_session.get(Customer, customer_id)
+
+    assert stored_customer is not None
+    assert stored_customer.email == "customer@example.com"
+    assert stored_customer.display_name == "Test Customer"

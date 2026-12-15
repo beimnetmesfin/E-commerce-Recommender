@@ -1,10 +1,12 @@
-
 from typing import Any
 from uuid import UUID
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from bamo.caching.generation import (
+    bump_recommendation_cache_generation,
+)
 from bamo.customers.repository import (
     create_customer as repository_create_customer,
     get_customer_by_id,
@@ -60,7 +62,6 @@ def create_customer(
     except IntegrityError as exc:
         db.rollback()
 
-        # Handle a concurrent request creating the same external ID.
         existing_customer = get_customer_by_external_id(
             db=db,
             tenant_id=tenant_id,
@@ -128,6 +129,17 @@ def update_customer(
         raise ValueError("At least one update field is required.")
 
     try:
+        existing_customer = get_customer_by_id(
+            db=db,
+            tenant_id=tenant_id,
+            customer_id=customer_id,
+        )
+
+        if existing_customer is None:
+            raise CustomerNotFoundError("Customer not found.")
+
+        was_active = existing_customer.is_active
+
         customer = repository_update_customer(
             db=db,
             tenant_id=tenant_id,
@@ -137,6 +149,12 @@ def update_customer(
 
         if customer is None:
             raise CustomerNotFoundError("Customer not found.")
+
+        if customer.is_active != was_active:
+            bump_recommendation_cache_generation(
+                db=db,
+                tenant_id=tenant_id,
+            )
 
         db.commit()
         db.refresh(customer)
@@ -177,7 +195,7 @@ def count_customers(
     tenant_id: UUID,
     is_active: bool | None = None,
 ) -> int:
-    """Return the number of customers owned by a tenant."""
+    """Count customers owned by a tenant."""
 
     return repository_count_customers(
         db=db,

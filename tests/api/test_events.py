@@ -9,6 +9,7 @@ from bamo.main import app
 from bamo.database.base import Base
 from bamo.database.session import get_db
 from bamo.database.models.tenant import Tenant
+from bamo.database.models.event import Event
 from bamo.authentication.api_keys import create_api_key
 
 
@@ -274,9 +275,10 @@ def test_create_event_with_missing_product_returns_404(
 
 def test_tenant_cannot_create_event_for_another_tenants_product(
     client,
+    db_session,
     two_tenants_api_keys,
 ):
-    _, raw_key_a, _, raw_key_b = two_tenants_api_keys
+    tenant_a, raw_key_a, _, raw_key_b = two_tenants_api_keys
 
     product_b = create_product(client, raw_key_b)
 
@@ -288,12 +290,21 @@ def test_tenant_cannot_create_event_for_another_tenants_product(
 
     assert response.status_code == 404
 
+    persisted_events = (
+        db_session.query(Event)
+        .filter(Event.tenant_id == tenant_a.id)
+        .count()
+    )
+
+    assert persisted_events == 0
+
 
 def test_tenant_cannot_create_event_for_another_tenants_customer(
     client,
+    db_session,
     two_tenants_api_keys,
 ):
-    _, raw_key_a, _, raw_key_b = two_tenants_api_keys
+    tenant_a, raw_key_a, _, raw_key_b = two_tenants_api_keys
 
     product_a = create_product(client, raw_key_a)
     customer_b = create_customer(client, raw_key_b)
@@ -308,6 +319,14 @@ def test_tenant_cannot_create_event_for_another_tenants_customer(
     )
 
     assert response.status_code == 404
+
+    persisted_events = (
+        db_session.query(Event)
+        .filter(Event.tenant_id == tenant_a.id)
+        .count()
+    )
+
+    assert persisted_events == 0
 
 
 # --------------------------------------------------
@@ -550,3 +569,186 @@ def test_list_events_without_api_key_returns_401(client):
     response = client.get("/api/v1/events/")
 
     assert response.status_code == 401
+
+
+def test_event_creation_increments_only_owning_tenant_generation(
+    client,
+    db_session,
+    two_tenants_api_keys,
+):
+    tenant_a, raw_key_a, tenant_b, _ = two_tenants_api_keys
+
+    product = create_product(client, raw_key_a)
+
+    db_session.refresh(tenant_a)
+    db_session.refresh(tenant_b)
+
+    generation_before = tenant_a.recommendation_cache_generation
+    other_generation_before = tenant_b.recommendation_cache_generation
+
+    response = client.post(
+        "/api/v1/events/",
+        headers={"X-API-Key": raw_key_a},
+        json=event_payload(product_id=product["id"]),
+    )
+
+    assert response.status_code == 201
+    assert response.json()["event_type"] == "view"
+
+    db_session.refresh(tenant_a)
+    db_session.refresh(tenant_b)
+
+    assert (
+        tenant_a.recommendation_cache_generation
+        == generation_before + 1
+    )
+    assert (
+        tenant_b.recommendation_cache_generation
+        == other_generation_before
+    )
+
+
+def test_create_event_rejects_timezone_naive_occurred_at(
+    client,
+    two_tenants_api_keys,
+):
+    _, raw_key_a, _, _ = two_tenants_api_keys
+
+    product = create_product(client, raw_key_a)
+
+    payload = event_payload(product_id=product["id"])
+    payload["occurred_at"] = "2026-12-14T12:00:00"
+
+    response = client.post(
+        "/api/v1/events/",
+        headers={"X-API-Key": raw_key_a},
+        json=payload,
+    )
+
+    assert response.status_code == 422
+
+
+def test_create_event_accepts_timezone_aware_occurred_at(
+    client,
+    two_tenants_api_keys,
+):
+    from datetime import datetime, timezone
+
+    _, raw_key_a, _, _ = two_tenants_api_keys
+
+    product = create_product(client, raw_key_a)
+
+    payload = event_payload(product_id=product["id"])
+    payload["occurred_at"] = datetime.now(timezone.utc).isoformat()
+
+    response = client.post(
+        "/api/v1/events/",
+        headers={"X-API-Key": raw_key_a},
+        json=payload,
+    )
+
+    assert response.status_code == 201
+    assert response.json()["occurred_at"] is not None
+
+
+def test_create_event_rejects_oversized_metadata(
+    client,
+    two_tenants_api_keys,
+):
+    _, raw_key_a, _, _ = two_tenants_api_keys
+
+    product = create_product(client, raw_key_a)
+
+    payload = event_payload(product_id=product["id"])
+    payload["event_metadata"] = {
+        "payload": "x" * (16 * 1024),
+    }
+
+    response = client.post(
+        "/api/v1/events/",
+        headers={"X-API-Key": raw_key_a},
+        json=payload,
+    )
+
+    assert response.status_code == 422
+
+
+def test_create_event_rejects_excessively_nested_metadata(
+    client,
+    two_tenants_api_keys,
+):
+    _, raw_key_a, _, _ = two_tenants_api_keys
+
+    product = create_product(client, raw_key_a)
+
+    metadata = {}
+    current = metadata
+
+    for _ in range(8):
+        current["nested"] = {}
+        current = current["nested"]
+
+    current["value"] = "too_deep"
+
+    payload = event_payload(product_id=product["id"])
+    payload["event_metadata"] = metadata
+
+    response = client.post(
+        "/api/v1/events/",
+        headers={"X-API-Key": raw_key_a},
+        json=payload,
+    )
+
+    assert response.status_code == 422
+
+
+def test_create_event_accepts_valid_nested_metadata(
+    client,
+    two_tenants_api_keys,
+):
+    _, raw_key_a, _, _ = two_tenants_api_keys
+
+    product = create_product(client, raw_key_a)
+
+    payload = event_payload(product_id=product["id"])
+    payload["event_metadata"] = {
+        "source": "demo_store",
+        "interaction": {
+            "page": "product_detail",
+            "device": "desktop",
+        },
+    }
+
+    response = client.post(
+        "/api/v1/events/",
+        headers={"X-API-Key": raw_key_a},
+        json=payload,
+    )
+
+    assert response.status_code == 201
+    assert response.json()["event_metadata"]["interaction"]["page"] == (
+        "product_detail"
+    )
+
+
+
+
+def test_event_schema_rejects_non_finite_metadata_numbers():
+    from uuid import uuid4
+
+    from pydantic import ValidationError
+
+    from bamo.events.schemas import EventCreateRequest
+
+    try:
+        EventCreateRequest(
+            product_id=uuid4(),
+            event_type="view",
+            event_metadata={"score": float("nan")},
+        )
+    except ValidationError:
+        pass
+    else:
+        raise AssertionError(
+            "Non-finite metadata numbers should be rejected."
+        )

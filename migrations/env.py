@@ -20,16 +20,21 @@ if config.config_file_name is not None:
 
 target_metadata = Base.metadata
 
-database_url = os.getenv("DATABASE_URL")
 
-if not database_url:
+# Alembic must use a dedicated migration database identity.
+# Never fall back to the runtime DATABASE_URL.
+migration_database_url = os.getenv("BAMO_MIGRATION_DATABASE_URL")
+
+if not migration_database_url:
     raise RuntimeError(
-        "DATABASE_URL environment variable is not configured."
+        "BAMO_MIGRATION_DATABASE_URL environment variable "
+        "is not configured. Alembic migrations require a "
+        "dedicated migration database connection."
     )
 
 config.set_main_option(
     "sqlalchemy.url",
-    database_url.replace("%", "%%"),
+    migration_database_url.replace("%", "%%"),
 )
 
 
