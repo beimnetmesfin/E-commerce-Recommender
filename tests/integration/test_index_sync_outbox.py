@@ -1,5 +1,4 @@
-
-from decimal import Decimal
+﻿from decimal import Decimal
 
 import pytest
 from sqlalchemy import create_engine, event, select, func
@@ -206,3 +205,116 @@ def test_failed_outbox_enqueue_rolls_back_product_creation(
 
     assert product_count == 0
     assert job_count == 0
+
+
+def test_failed_outbox_enqueue_rolls_back_product_update(
+    db_session,
+    tenant,
+    monkeypatch,
+):
+    import bamo.catalog.service as product_service
+
+    product = create_product(
+        db_session,
+        tenant.id,
+        product_data(),
+    )
+
+    product_id = product.id
+
+    # Remove the creation job to isolate the update operation.
+    db_session.query(IndexSyncJob).delete()
+    db_session.commit()
+
+    original_enqueue = product_service._enqueue_index_sync
+
+    def failing_enqueue(db, tenant_id, product_id):
+        original_enqueue(db, tenant_id, product_id)
+        raise RuntimeError("Simulated outbox failure")
+
+    monkeypatch.setattr(
+        product_service,
+        "_enqueue_index_sync",
+        failing_enqueue,
+    )
+
+    with pytest.raises(RuntimeError, match="Simulated outbox failure"):
+        update_product(
+            db_session,
+            tenant.id,
+            product_id,
+            {"title": "Updated Product"},
+        )
+
+    persisted_product = db_session.scalar(
+        select(Product).where(
+            Product.id == product_id,
+            Product.tenant_id == tenant.id,
+        )
+    )
+
+    jobs = get_jobs(
+        db_session,
+        tenant.id,
+        product_id,
+    )
+
+    assert persisted_product is not None
+    assert persisted_product.title == "Test Product"
+    assert jobs == []
+
+
+def test_failed_outbox_enqueue_rolls_back_product_deletion(
+    db_session,
+    tenant,
+    monkeypatch,
+):
+    import bamo.catalog.service as product_service
+
+    product = create_product(
+        db_session,
+        tenant.id,
+        product_data(),
+    )
+
+    product_id = product.id
+
+    # Remove the creation job to isolate the deletion operation.
+    db_session.query(IndexSyncJob).delete()
+    db_session.commit()
+
+    original_enqueue = product_service._enqueue_index_sync
+
+    def failing_enqueue(db, tenant_id, product_id):
+        original_enqueue(db, tenant_id, product_id)
+        raise RuntimeError("Simulated outbox failure")
+
+    monkeypatch.setattr(
+        product_service,
+        "_enqueue_index_sync",
+        failing_enqueue,
+    )
+
+    with pytest.raises(RuntimeError, match="Simulated outbox failure"):
+        delete_product(
+            db_session,
+            tenant.id,
+            product_id,
+        )
+
+    persisted_product = db_session.scalar(
+        select(Product).where(
+            Product.id == product_id,
+            Product.tenant_id == tenant.id,
+        )
+    )
+
+    jobs = get_jobs(
+        db_session,
+        tenant.id,
+        product_id,
+    )
+
+    assert persisted_product is not None
+    assert persisted_product.title == "Test Product"
+    assert jobs == []

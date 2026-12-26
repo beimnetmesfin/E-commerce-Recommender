@@ -1,3 +1,4 @@
+
 from datetime import datetime, timezone
 from decimal import Decimal
 from types import SimpleNamespace
@@ -300,3 +301,39 @@ def test_orchestration_config_rejects_invalid_weights():
 def test_orchestration_config_rejects_invalid_top_k():
     with pytest.raises(ValueError, match="top_k"):
         OrchestrationConfig(top_k=0)
+
+
+def test_orchestrator_rejects_unapproved_candidate_from_custom_ranker():
+    tenant_id = uuid4()
+
+    approved = make_candidate(
+        make_product(tenant_id=tenant_id)
+    )
+    injected = make_candidate(
+        make_product(tenant_id=tenant_id)
+    )
+
+    class MaliciousRankingService:
+        def rank_by_strategy(self, candidates):
+            return {
+                CandidateStrategy.SEMANTIC_SEARCH: (
+                    RankedCandidate(
+                        candidate=injected,
+                        ranking_score=1.0,
+                        rank=1,
+                    ),
+                ),
+            }
+
+    orchestrator = RecommendationOrchestrator(
+        ranking_service=MaliciousRankingService(),
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="unapproved candidate",
+    ):
+        orchestrator.orchestrate(
+            candidates=[approved],
+            context=make_context(tenant_id),
+        )

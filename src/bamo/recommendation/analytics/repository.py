@@ -1,13 +1,10 @@
-
-from datetime import datetime
+﻿from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import case, func, select
-from sqlalchemy.orm import Session, aliased
+from sqlalchemy import bindparam, case, func, select, text
+from sqlalchemy.orm import Session
 
 from bamo.database.models.event import Event
-from bamo.database.models.order import Order
-from bamo.database.models.order_item import OrderItem
 from bamo.database.models.product import Product
 
 
@@ -35,8 +32,8 @@ def get_trending_products(
     """
     Return active tenant products ranked by weighted recent interactions.
 
-    The popularity score is calculated from events occurring at or after
-    the supplied timestamp. Products without qualifying events are omitted.
+    Qualifying events are aggregated by tenant and product before joining
+    active products. Products without qualifying events are omitted.
     """
     if not isinstance(tenant_id, UUID):
         raise ValueError("Invalid tenant ID.")
@@ -54,37 +51,144 @@ def get_trending_products(
     ):
         raise ValueError("Limit must be between 1 and 100.")
 
-    weighted_score = func.sum(
-        case(
-            EVENT_WEIGHTS,
-            value=Event.event_type,
-            else_=0,
-        )
-    ).label("popularity_score")
+    dialect = db.get_bind().dialect.name
 
-    statement = (
-        select(Product, weighted_score)
-        .join(
-            Event,
-            (Event.product_id == Product.id)
-            & (Event.tenant_id == Product.tenant_id),
-        )
-        .where(
-            Product.tenant_id == tenant_id,
-            Product.is_active.is_(True),
-            Event.tenant_id == tenant_id,
-            Event.occurred_at >= since,
-            Event.event_type.in_(EVENT_WEIGHTS),
-        )
-        .group_by(Product.id)
-        .order_by(
-            weighted_score.desc(),
-            Product.id.asc(),
-        )
-        .limit(limit)
+    if dialect == "postgresql":
+        query = """
+            WITH active_product_ids AS MATERIALIZED (
+                SELECT
+                    p.id,
+                    p.tenant_id
+                FROM products AS p
+                WHERE
+                    p.tenant_id = :tenant_id
+                    AND p.is_active IS TRUE
+            ),
+            event_scores AS MATERIALIZED (
+                SELECT
+                    e.tenant_id,
+                    e.product_id,
+                    SUM(
+                        CASE e.event_type
+                            WHEN 'view' THEN 1
+                            WHEN 'click' THEN 2
+                            WHEN 'like' THEN 3
+                            WHEN 'add_to_cart' THEN 4
+                            WHEN 'purchase' THEN 5
+                            ELSE 0
+                        END
+                    ) AS popularity_score
+                FROM events AS e
+                WHERE
+                    e.tenant_id = :tenant_id
+                    AND e.occurred_at >= :since
+                    AND e.event_type IN (
+                        'view',
+                        'click',
+                        'like',
+                        'add_to_cart',
+                        'purchase'
+                    )
+                GROUP BY
+                    e.tenant_id,
+                    e.product_id
+            ),
+            top_products AS (
+                SELECT
+                    active_product_ids.id,
+                    active_product_ids.tenant_id,
+                    event_scores.popularity_score
+                FROM event_scores
+                JOIN active_product_ids
+                    ON active_product_ids.id = event_scores.product_id
+                    AND active_product_ids.tenant_id = event_scores.tenant_id
+                ORDER BY
+                    event_scores.popularity_score DESC,
+                    active_product_ids.id ASC
+                LIMIT :limit
+            )
+            SELECT
+                p.*,
+                top_products.popularity_score AS score
+            FROM top_products
+            JOIN products AS p
+                ON p.id = top_products.id
+                AND p.tenant_id = top_products.tenant_id
+            ORDER BY
+                top_products.popularity_score DESC,
+                p.id ASC
+        """
+    else:
+        query = """
+            WITH active_products AS MATERIALIZED (
+                SELECT p.*
+                FROM products AS p
+                WHERE
+                    p.tenant_id = :tenant_id
+                    AND p.is_active IS TRUE
+            ),
+            event_scores AS MATERIALIZED (
+                SELECT
+                    e.tenant_id,
+                    e.product_id,
+                    SUM(
+                        CASE e.event_type
+                            WHEN 'view' THEN 1
+                            WHEN 'click' THEN 2
+                            WHEN 'like' THEN 3
+                            WHEN 'add_to_cart' THEN 4
+                            WHEN 'purchase' THEN 5
+                            ELSE 0
+                        END
+                    ) AS popularity_score
+                FROM events AS e
+                WHERE
+                    e.tenant_id = :tenant_id
+                    AND e.occurred_at >= :since
+                    AND e.event_type IN (
+                        'view',
+                        'click',
+                        'like',
+                        'add_to_cart',
+                        'purchase'
+                    )
+                GROUP BY
+                    e.tenant_id,
+                    e.product_id
+            )
+            SELECT
+                p.*,
+                event_scores.popularity_score AS score
+            FROM event_scores
+            JOIN active_products AS p
+                ON p.id = event_scores.product_id
+            ORDER BY
+                event_scores.popularity_score DESC,
+                p.id ASC
+            LIMIT :limit
+        """
+
+    statement = text(query).bindparams(
+        bindparam(
+            "tenant_id",
+            type_=Product.__table__.c.tenant_id.type,
+        ),
+        bindparam(
+            "since",
+            type_=Event.__table__.c.occurred_at.type,
+        ),
     )
 
-    rows = db.execute(statement).all()
+    rows = (
+        db.query(Product, text("score"))
+        .from_statement(statement)
+        .params(
+            tenant_id=tenant_id,
+            since=since,
+            limit=limit,
+        )
+        .all()
+    )
 
     return [
         (product, int(score))
@@ -100,20 +204,10 @@ def get_frequently_bought_together(
     min_support: int = 2,
 ) -> list[tuple[Product, int]]:
     """
-    Return products frequently purchased in the same orders as product_id.
+    Return active products frequently purchased alongside product_id.
 
     Support is the number of distinct eligible orders containing both
     products, not the total number of purchased units.
-
-    Eligible order statuses:
-        - paid
-        - fulfilled
-        - partially_refunded
-
-    For partially refunded orders, a line item is included only when its
-    remaining purchased quantity is greater than zero.
-
-    Only active products belonging to the requested tenant are returned.
     """
     if not isinstance(tenant_id, UUID):
         raise ValueError("Invalid tenant ID.")
@@ -133,79 +227,111 @@ def get_frequently_bought_together(
         or not isinstance(min_support, int)
         or min_support < 1
     ):
-        raise ValueError("Minimum support must be a positive integer.")
+        raise ValueError(
+            "Minimum support must be a positive integer."
+        )
 
-    # One row per tenant/order/product.
-    #
-    # DISTINCT is important: if an order contains multiple line items
-    # for the same product, that order must still count only once.
-    eligible_order_products = (
-        select(
-            Order.tenant_id.label("tenant_id"),
-            Order.id.label("order_id"),
-            OrderItem.product_id.label("product_id"),
+    dialect = db.get_bind().dialect.name
+
+    if dialect == "postgresql":
+        product_lookup = """
+        CROSS JOIN LATERAL (
+            SELECT p.*
+            FROM products AS p
+            WHERE
+                p.tenant_id = :tenant_id
+                AND p.id = support.product_id
+                AND p.is_active IS TRUE
+            OFFSET 0
+        ) AS product
+        """
+    else:
+        product_lookup = """
+        JOIN products AS product
+            ON product.tenant_id = :tenant_id
+            AND product.id = support.product_id
+            AND product.is_active IS TRUE
+        """
+
+    statement = text(f"""
+        WITH target_orders AS MATERIALIZED (
+            SELECT DISTINCT
+                o.tenant_id,
+                o.id AS order_id
+            FROM orders AS o
+            JOIN order_items AS target_item
+                ON target_item.tenant_id = o.tenant_id
+                AND target_item.order_id = o.id
+            WHERE
+                o.tenant_id = :tenant_id
+                AND o.status IN :eligible_order_statuses
+                AND target_item.product_id = :product_id
+                AND target_item.quantity >
+                    target_item.refunded_quantity
+                AND EXISTS (
+                    SELECT 1
+                    FROM products AS target_product
+                    WHERE
+                        target_product.tenant_id = :tenant_id
+                        AND target_product.id = :product_id
+                        AND target_product.is_active IS TRUE
+                )
+        ),
+        companion_support AS MATERIALIZED (
+            SELECT
+                companion_item.product_id,
+                COUNT(DISTINCT companion_item.order_id) AS score
+            FROM target_orders
+            JOIN order_items AS companion_item
+                ON companion_item.tenant_id = target_orders.tenant_id
+                AND companion_item.order_id = target_orders.order_id
+            WHERE
+                companion_item.quantity >
+                    companion_item.refunded_quantity
+                AND companion_item.product_id <> :product_id
+            GROUP BY companion_item.product_id
+            HAVING
+                COUNT(DISTINCT companion_item.order_id)
+                    >= :min_support
         )
-        .join(
-            OrderItem,
-            (OrderItem.tenant_id == Order.tenant_id)
-            & (OrderItem.order_id == Order.id),
-        )
-        .where(
-            Order.tenant_id == tenant_id,
-            Order.status.in_(ELIGIBLE_ORDER_STATUSES),
-            OrderItem.quantity > OrderItem.refunded_quantity,
-        )
-        .distinct()
-        .subquery("eligible_order_products")
+        SELECT
+            product.*,
+            support.score
+        FROM companion_support AS support
+        {product_lookup}
+        ORDER BY
+            support.score DESC,
+            product.id ASC
+        LIMIT :limit
+    """).bindparams(
+        bindparam(
+            "tenant_id",
+            type_=Product.__table__.c.tenant_id.type,
+        ),
+        bindparam(
+            "product_id",
+            type_=Product.__table__.c.id.type,
+        ),
+        bindparam(
+            "eligible_order_statuses",
+            expanding=True,
+        ),
     )
 
-    target_lines = eligible_order_products.alias("target_lines")
-    companion_lines = eligible_order_products.alias("companion_lines")
-
-    target_product = aliased(Product)
-
-    order_support = func.count(
-        func.distinct(companion_lines.c.order_id)
-    ).label("order_support")
-
-    statement = (
-        select(Product, order_support)
-        .select_from(target_lines)
-        .join(
-            companion_lines,
-            (companion_lines.c.tenant_id == target_lines.c.tenant_id)
-            & (companion_lines.c.order_id == target_lines.c.order_id),
+    rows = (
+        db.query(Product, text("score"))
+        .from_statement(statement)
+        .params(
+            tenant_id=tenant_id,
+            product_id=product_id,
+            min_support=min_support,
+            limit=limit,
+            eligible_order_statuses=ELIGIBLE_ORDER_STATUSES,
         )
-        .join(
-            target_product,
-            (target_product.id == target_lines.c.product_id)
-            & (target_product.tenant_id == target_lines.c.tenant_id),
-        )
-        .join(
-            Product,
-            (Product.id == companion_lines.c.product_id)
-            & (Product.tenant_id == companion_lines.c.tenant_id),
-        )
-        .where(
-            target_lines.c.tenant_id == tenant_id,
-            target_lines.c.product_id == product_id,
-            target_product.is_active.is_(True),
-            Product.tenant_id == tenant_id,
-            Product.is_active.is_(True),
-            companion_lines.c.product_id != product_id,
-        )
-        .group_by(Product.id)
-        .having(order_support >= min_support)
-        .order_by(
-            order_support.desc(),
-            Product.id.asc(),
-        )
-        .limit(limit)
+        .all()
     )
-
-    rows = db.execute(statement).all()
 
     return [
-        (product, int(support))
-        for product, support in rows
+        (product, int(score))
+        for product, score in rows
     ]

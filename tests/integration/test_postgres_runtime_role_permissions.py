@@ -1,4 +1,4 @@
-import os
+﻿import os
 from uuid import uuid4
 
 import pytest
@@ -15,9 +15,7 @@ from bamo.database.models import Tenant
 def runtime_session_factory(monkeypatch):
     """Create BAMO's application session factory using the restricted role."""
 
-    security_database_url = os.getenv(
-        "BAMO_SECURITY_APP_DATABASE_URL"
-    )
+    security_database_url = os.getenv("BAMO_SECURITY_APP_DATABASE_URL")
 
     if not security_database_url:
         pytest.skip(
@@ -27,12 +25,10 @@ def runtime_session_factory(monkeypatch):
 
     parsed_url = make_url(security_database_url)
 
-    # The security audit URL may use the generic PostgreSQL driver name.
     runtime_url = parsed_url.set(
         drivername="postgresql+psycopg"
     ).render_as_string(hide_password=False)
 
-    # Never allow this test to run against a real application database.
     if parsed_url.database != "bamo_security_test":
         pytest.fail(
             "Safety check failed: runtime permission tests "
@@ -42,7 +38,6 @@ def runtime_session_factory(monkeypatch):
     monkeypatch.setenv("APP_ENV", "development")
     monkeypatch.setenv("DATABASE_URL", runtime_url)
 
-    # Ensure a fresh application engine is created for this test.
     monkeypatch.setattr(session_module, "_engine", None)
     monkeypatch.setattr(session_module, "_session_factory", None)
 
@@ -55,10 +50,7 @@ def runtime_session_factory(monkeypatch):
 def test_application_session_uses_restricted_runtime_role(
     runtime_session_factory,
 ):
-    """
-    BAMO's actual SQLAlchemy session factory must use the restricted
-    runtime role, not the database migration role.
-    """
+    """Verify the application uses the restricted runtime database role."""
 
     engine = runtime_session_factory.kw["bind"]
 
@@ -70,14 +62,12 @@ def test_application_session_uses_restricted_runtime_role(
         assert identity.current_user == "bamo_app"
         assert identity.current_database == "bamo_security_test"
 
-        # Runtime access to application data must work.
         tenant_count = connection.execute(
             text("SELECT COUNT(*) FROM public.tenants")
         ).scalar_one()
 
         assert tenant_count >= 0
 
-    # Runtime credentials must not be able to create schema objects.
     probe_table = f"__bamo_runtime_probe_{uuid4().hex}"
 
     with pytest.raises(ProgrammingError):
@@ -89,7 +79,6 @@ def test_application_session_uses_restricted_runtime_role(
                 )
             )
 
-    # Runtime credentials must not be able to modify migration history.
     with pytest.raises(ProgrammingError):
         with engine.begin() as connection:
             connection.execute(
@@ -103,18 +92,13 @@ def test_application_session_uses_restricted_runtime_role(
 def test_runtime_role_can_insert_update_and_delete_tenant(
     runtime_session_factory,
 ):
-    """
-    The restricted application role must perform normal tenant writes.
-
-    All operations are rolled back so the security test leaves no data.
-    """
+    """Verify normal tenant writes work and can be rolled back."""
 
     tenant_id = uuid4()
     tenant_slug = f"runtime-permission-{tenant_id.hex}"
 
     with Session(runtime_session_factory.kw["bind"]) as db:
         try:
-            # 1. INSERT: create a tenant using the runtime role.
             tenant = Tenant(
                 id=tenant_id,
                 name="Runtime Permission Test",
@@ -129,22 +113,18 @@ def test_runtime_role_can_insert_update_and_delete_tenant(
             assert stored_tenant is not None
             assert stored_tenant.name == "Runtime Permission Test"
 
-            # 2. UPDATE: modify the tenant using the runtime role.
             stored_tenant.name = "Updated Runtime Permission Test"
             db.flush()
 
             assert stored_tenant.name == "Updated Runtime Permission Test"
 
-            # 3. DELETE: remove the tenant using the runtime role.
             db.delete(stored_tenant)
             db.flush()
 
             assert db.get(Tenant, tenant_id) is None
 
-            # Undo INSERT, UPDATE and DELETE together.
             db.rollback()
 
-            # Verify the tenant does not exist after rollback.
             remaining_count = db.execute(
                 text(
                     "SELECT COUNT(*) FROM public.tenants "
@@ -157,3 +137,68 @@ def test_runtime_role_can_insert_update_and_delete_tenant(
 
         finally:
             db.rollback()
+
+
+def test_runtime_role_has_least_privilege_default_acls(
+    runtime_session_factory,
+):
+    """Verify default ACLs preserve required access without excess privileges."""
+
+    engine = runtime_session_factory.kw["bind"]
+
+    with engine.connect() as connection:
+        identity = connection.execute(
+            text("SELECT current_user, current_database()")
+        ).one()
+
+        assert identity.current_user == "bamo_app"
+        assert identity.current_database == "bamo_security_test"
+
+        rows = connection.execute(
+            text(
+                """
+                SELECT
+                    d.defaclobjtype AS object_type,
+                    acl.privilege_type,
+                    acl.is_grantable
+                FROM pg_default_acl AS d
+                JOIN pg_namespace AS n
+                    ON n.oid = d.defaclnamespace
+                CROSS JOIN LATERAL aclexplode(d.defaclacl) AS acl
+                WHERE pg_get_userbyid(d.defaclrole) = 'bamo_migrator'
+                  AND n.nspname = 'public'
+                  AND acl.grantee = (
+                      SELECT oid
+                      FROM pg_roles
+                      WHERE rolname = 'bamo_app'
+                  )
+                """
+            )
+        ).mappings().all()
+
+    sequence_privileges = {
+        row["privilege_type"]
+        for row in rows
+        if row["object_type"] == "S"
+    }
+
+    table_privileges = {
+        row["privilege_type"]
+        for row in rows
+        if row["object_type"] == "r"
+    }
+
+    assert sequence_privileges == {"SELECT", "USAGE"}, (
+        f"Unexpected default sequence privileges: {sequence_privileges}"
+    )
+
+    assert table_privileges == {
+        "SELECT",
+        "INSERT",
+        "UPDATE",
+        "DELETE",
+    }, f"Unexpected default table privileges: {table_privileges}"
+
+    assert all(not row["is_grantable"] for row in rows), (
+        "Runtime role must not receive grantable default privileges."
+    )

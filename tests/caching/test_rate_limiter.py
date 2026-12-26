@@ -278,3 +278,47 @@ def test_invalid_rate_limit_arguments_are_rejected(
             limit=limit,
             window_seconds=window,
         )
+def test_production_recovers_when_redis_becomes_available():
+    redis = FakeRedis()
+    limiter = RateLimiter(redis, fail_closed=True)
+
+    redis.fail = True
+
+    with pytest.raises(RateLimiterUnavailable):
+        limiter.check(
+            scope="tenant",
+            identity="tenant-a",
+            limit=2,
+            window_seconds=60,
+        )
+
+    redis.fail = False
+
+    result = limiter.check(
+        scope="tenant",
+        identity="tenant-a",
+        limit=2,
+        window_seconds=60,
+    )
+
+    assert result.allowed is True
+    assert result.remaining == 1
+
+    second_result = limiter.check(
+        scope="tenant",
+        identity="tenant-a",
+        limit=2,
+        window_seconds=60,
+    )
+
+    assert second_result.allowed is True
+    assert second_result.remaining == 0
+
+    third_result = limiter.check(
+        scope="tenant",
+        identity="tenant-a",
+        limit=2,
+        window_seconds=60,
+    )
+
+    assert third_result.allowed is False

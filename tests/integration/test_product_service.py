@@ -393,3 +393,110 @@ def test_tenant_cannot_delete_another_tenants_product(
         delete_product(db_session, tenant_a.id, product.id)
 
     assert get_product(db_session, tenant_b.id, product.id).id == product.id
+
+# --------------------------------------------------
+# TENANT PRODUCT QUOTA TESTS
+# --------------------------------------------------
+
+def test_create_product_allows_products_up_to_tenant_quota(
+    db_session,
+    two_tenants,
+):
+    tenant_a, _ = two_tenants
+    tenant_a.max_products = 2
+    db_session.flush()
+
+    create_product(db_session, tenant_a.id, product_data("QUOTA-001"))
+    create_product(db_session, tenant_a.id, product_data("QUOTA-002"))
+
+    assert count_products(db_session, tenant_a.id) == 2
+
+
+def test_create_product_rejects_product_over_tenant_quota(
+    db_session,
+    two_tenants,
+):
+    from bamo.catalog.service import TenantQuotaExceededError
+
+    tenant_a, _ = two_tenants
+    tenant_a.max_products = 1
+    db_session.flush()
+
+    create_product(db_session, tenant_a.id, product_data("QUOTA-001"))
+
+    with pytest.raises(TenantQuotaExceededError) as exc_info:
+        create_product(db_session, tenant_a.id, product_data("QUOTA-002"))
+
+    assert exc_info.value.max_products == 1
+    assert count_products(db_session, tenant_a.id) == 1
+
+
+def test_product_quota_is_independent_between_tenants(
+    db_session,
+    two_tenants,
+):
+    from bamo.catalog.service import TenantQuotaExceededError
+
+    tenant_a, tenant_b = two_tenants
+    tenant_a.max_products = 1
+    tenant_b.max_products = 2
+    db_session.flush()
+
+    create_product(db_session, tenant_a.id, product_data("A-001"))
+    create_product(db_session, tenant_b.id, product_data("B-001"))
+    create_product(db_session, tenant_b.id, product_data("B-002"))
+
+    with pytest.raises(TenantQuotaExceededError):
+        create_product(db_session, tenant_a.id, product_data("A-002"))
+
+    assert count_products(db_session, tenant_a.id) == 1
+    assert count_products(db_session, tenant_b.id) == 2
+
+
+def test_duplicate_product_still_reports_duplicate_at_quota(
+    db_session,
+    two_tenants,
+):
+    tenant_a, _ = two_tenants
+    tenant_a.max_products = 1
+    db_session.flush()
+
+    create_product(db_session, tenant_a.id, product_data("QUOTA-001"))
+
+    with pytest.raises(ProductAlreadyExistsError):
+        create_product(db_session, tenant_a.id, product_data("QUOTA-001"))
+
+
+def test_quota_rejection_does_not_create_product_or_sync_job(
+    db_session,
+    two_tenants,
+):
+    from bamo.catalog.service import TenantQuotaExceededError
+    from bamo.database.models.index_sync_job import IndexSyncJob
+
+    tenant_a, _ = two_tenants
+    tenant_a.max_products = 1
+    db_session.flush()
+
+    create_product(db_session, tenant_a.id, product_data("QUOTA-001"))
+
+    jobs_before = db_session.scalar(
+        select(IndexSyncJob).where(
+            IndexSyncJob.tenant_id == tenant_a.id
+        ).count()
+    ) if False else None
+
+    with pytest.raises(TenantQuotaExceededError):
+        create_product(db_session, tenant_a.id, product_data("QUOTA-002"))
+
+    products = db_session.scalars(
+        select(Product).where(Product.tenant_id == tenant_a.id)
+    ).all()
+
+    jobs = db_session.scalars(
+        select(IndexSyncJob).where(IndexSyncJob.tenant_id == tenant_a.id)
+    ).all()
+
+    assert len(products) == 1
+    assert len(jobs) == 1
+    assert products[0].external_id == "QUOTA-001"

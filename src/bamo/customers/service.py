@@ -1,3 +1,4 @@
+
 from typing import Any
 from uuid import UUID
 
@@ -171,7 +172,7 @@ def delete_customer(
     tenant_id: UUID,
     customer_id: UUID,
 ) -> None:
-    """Delete a tenant-owned customer."""
+    """Delete a tenant-owned customer and invalidate recommendation caches."""
 
     try:
         deleted = repository_delete_customer(
@@ -182,6 +183,11 @@ def delete_customer(
 
         if not deleted:
             raise CustomerNotFoundError("Customer not found.")
+
+        bump_recommendation_cache_generation(
+            db=db,
+            tenant_id=tenant_id,
+        )
 
         db.commit()
 

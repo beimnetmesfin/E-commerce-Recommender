@@ -1,4 +1,4 @@
-﻿
+
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -54,6 +54,14 @@ def reset_fake_manager(monkeypatch):
         main,
         "dispose_database_engine",
         MagicMock(),
+    )
+
+
+    monkeypatch.setattr(
+        main,
+        "verify_database_connection",
+        MagicMock(),
+        raising=False,
     )
 
     monkeypatch.setattr(
@@ -234,6 +242,147 @@ def test_redis_is_closed_when_database_disposal_fails(
     ):
         with TestClient(main.app):
             pass
+
+    manager = FakeRedisConnectionManager.instances[0]
+
+    assert manager.close_calls == 1
+    assert manager.available is False
+    assert main.app.state.redis_client is None
+    assert main.app.state.rate_limiter is None
+    assert main.dispose_database_engine.call_count == 1
+
+def test_development_startup_does_not_verify_database(monkeypatch):
+    database_check = MagicMock()
+
+    monkeypatch.setattr(
+        main,
+        "verify_database_connection",
+        database_check,
+        raising=False,
+    )
+
+    with TestClient(main.app) as client:
+        assert client.get("/health").status_code == 200
+
+    database_check.assert_not_called()
+
+
+def test_test_environment_startup_does_not_verify_database(monkeypatch):
+    database_check = MagicMock()
+
+    monkeypatch.setattr(
+        main,
+        "verify_database_connection",
+        database_check,
+        raising=False,
+    )
+
+    test_settings = SimpleNamespace(
+        redis_enabled=False,
+        app_env="test",
+        allowed_hosts=("testserver",),
+        rate_limit_enabled=False,
+        rate_limit_ip_requests=120,
+        rate_limit_tenant_requests=300,
+        rate_limit_admin_requests=30,
+        rate_limit_window_seconds=60,
+    )
+
+    monkeypatch.setattr(
+        main,
+        "get_settings",
+        lambda: test_settings,
+    )
+
+    with TestClient(main.app) as client:
+        assert client.get("/health").status_code == 200
+
+    database_check.assert_not_called()
+
+
+def test_production_startup_verifies_database_before_serving(
+    monkeypatch,
+):
+    database_check = MagicMock()
+
+    monkeypatch.setattr(
+        main,
+        "verify_database_connection",
+        database_check,
+        raising=False,
+    )
+
+    production_settings = SimpleNamespace(
+        redis_enabled=True,
+        app_env="production",
+        allowed_hosts=("testserver",),
+        rate_limit_enabled=True,
+        rate_limit_ip_requests=120,
+        rate_limit_tenant_requests=300,
+        rate_limit_admin_requests=30,
+        rate_limit_window_seconds=60,
+    )
+
+    monkeypatch.setattr(
+        main,
+        "get_settings",
+        lambda: production_settings,
+    )
+
+    with TestClient(main.app) as client:
+        database_check.assert_called_once_with()
+
+        response = client.get("/health")
+        assert response.status_code == 200
+
+    manager = FakeRedisConnectionManager.instances[0]
+
+    assert manager.connect_calls == 1
+    assert manager.close_calls == 1
+    assert main.dispose_database_engine.call_count == 1
+
+
+def test_production_database_failure_aborts_startup_and_cleans_up(
+    monkeypatch,
+):
+    database_check = MagicMock(
+        side_effect=RuntimeError(
+            "Database connectivity check failed."
+        )
+    )
+
+    monkeypatch.setattr(
+        main,
+        "verify_database_connection",
+        database_check,
+        raising=False,
+    )
+
+    production_settings = SimpleNamespace(
+        redis_enabled=True,
+        app_env="production",
+        allowed_hosts=("testserver",),
+        rate_limit_enabled=True,
+        rate_limit_ip_requests=120,
+        rate_limit_tenant_requests=300,
+        rate_limit_admin_requests=30,
+        rate_limit_window_seconds=60,
+    )
+
+    monkeypatch.setattr(
+        main,
+        "get_settings",
+        lambda: production_settings,
+    )
+
+    with pytest.raises(
+        RuntimeError,
+        match="Database connectivity check failed",
+    ):
+        with TestClient(main.app):
+            pass
+
+    database_check.assert_called_once_with()
 
     manager = FakeRedisConnectionManager.instances[0]
 

@@ -1,5 +1,4 @@
-
-from dataclasses import dataclass
+﻿from dataclasses import dataclass
 
 from bamo.database.models.product import Product
 from bamo.recommendation.business_rules.context import (
@@ -18,19 +17,30 @@ class EligibilityResult:
     reasons: tuple[str, ...] = ()
 
 
-def evaluate_product_eligibility(
+def _normalize_policy_categories(
+    policy: RecommendationPolicy,
+) -> tuple[frozenset[str], frozenset[str]]:
+    """Normalize policy categories for case-insensitive matching."""
+    included_categories = frozenset(
+        value.casefold()
+        for value in policy.include_categories
+    )
+    excluded_categories = frozenset(
+        value.casefold()
+        for value in policy.exclude_categories
+    )
+
+    return included_categories, excluded_categories
+
+
+def _evaluate_product_eligibility(
     product: Product,
     context: RecommendationContext,
     policy: RecommendationPolicy,
+    included_categories: frozenset[str],
+    excluded_categories: frozenset[str],
 ) -> EligibilityResult:
-    """
-    Evaluate whether a product is eligible for recommendation.
-
-    This function assumes that the supplied policy has already passed
-    validate_recommendation_policy().
-
-    Multiple exclusion reasons may be returned for one product.
-    """
+    """Evaluate eligibility using pre-normalized category sets."""
 
     reasons: list[str] = []
 
@@ -63,16 +73,6 @@ def evaluate_product_eligibility(
         if isinstance(product.category, str)
         else None
     )
-
-    included_categories = {
-        value.casefold()
-        for value in policy.include_categories
-    }
-
-    excluded_categories = {
-        value.casefold()
-        for value in policy.exclude_categories
-    }
 
     if included_categories:
         if category not in included_categories:
@@ -114,4 +114,30 @@ def evaluate_product_eligibility(
     return EligibilityResult(
         eligible=not reasons,
         reasons=tuple(reasons),
+    )
+
+
+def evaluate_product_eligibility(
+    product: Product,
+    context: RecommendationContext,
+    policy: RecommendationPolicy,
+) -> EligibilityResult:
+    """
+    Evaluate whether a product is eligible for recommendation.
+
+    This function assumes that the supplied policy has already passed
+    validate_recommendation_policy().
+
+    Multiple exclusion reasons may be returned for one product.
+    """
+    included_categories, excluded_categories = (
+        _normalize_policy_categories(policy)
+    )
+
+    return _evaluate_product_eligibility(
+        product=product,
+        context=context,
+        policy=policy,
+        included_categories=included_categories,
+        excluded_categories=excluded_categories,
     )

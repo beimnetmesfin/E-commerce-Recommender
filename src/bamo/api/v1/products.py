@@ -32,6 +32,7 @@ from bamo.catalog.service import (
     ProductAlreadyExistsError,
     ProductNotFoundError,
     ProductHasEventsError,
+    TenantQuotaExceededError,
 )
 
 
@@ -65,6 +66,12 @@ def create_product_endpoint(
             status_code=status.HTTP_409_CONFLICT,
             detail="A product with this external ID already exists.",
         )
+
+    except TenantQuotaExceededError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
 
 
 @router.get(

@@ -2,6 +2,8 @@
 from contextlib import asynccontextmanager
 import logging
 
+import anyio
+
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
@@ -18,7 +20,14 @@ from bamo.core.request_size_limit import (
     MAX_REQUEST_BODY_BYTES,
     RequestBodyLimitMiddleware,
 )
-from bamo.database.session import dispose_database_engine
+from bamo.database.session import (
+    dispose_database_engine,
+    get_database_checkout_timing,
+    get_database_identity,
+    get_database_pool_status,
+    reset_database_checkout_timing,
+    verify_database_connection,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -63,15 +72,12 @@ class ConfigurableTrustedHostMiddleware:
 
         allowed_hosts = getattr(settings, "allowed_hosts", ())
 
-        # Missing production configuration fails closed.
         validator = TrustedHostMiddleware(
             self.app,
             allowed_hosts=list(allowed_hosts),
             www_redirect=False,
         )
 
-        # DNS hostnames are case-insensitive. Normalize the Host header
-        # before passing it to Starlette's trusted-host validator.
         normalized_scope = dict(scope)
         normalized_scope["headers"] = [
             (
@@ -98,6 +104,9 @@ async def lifespan(application: FastAPI):
     application.state.cache_metrics = CacheMetrics()
 
     try:
+        if settings.app_env == "production":
+            verify_database_connection()
+
         redis_manager.connect()
         application.state.redis_client = redis_manager.client
 
@@ -123,7 +132,6 @@ async def lifespan(application: FastAPI):
         yield
 
     finally:
-        # Always attempt Redis cleanup, even if database disposal fails.
         try:
             dispose_database_engine()
         finally:
@@ -266,6 +274,120 @@ def health_check():
         "status": "healthy",
         "service": "BAMO API",
         "version": app.version,
+    }
+
+
+def _allow_local_diagnostics(request: Request) -> bool:
+    """Allow diagnostics only in non-production loopback requests."""
+
+    settings = getattr(request.app.state, "settings", None)
+    client = request.client
+
+    return (
+        settings is not None
+        and settings.app_env != "production"
+        and client is not None
+        and client.host in {"127.0.0.1", "::1"}
+    )
+
+
+@app.get(
+    "/_diagnostics/threadpool",
+    include_in_schema=False,
+)
+async def threadpool_diagnostics(request: Request):
+    """Expose local development thread-pool metrics only."""
+
+    if not _allow_local_diagnostics(request):
+        raise HTTPException(
+            status_code=404,
+            detail="Not Found",
+        )
+
+    limiter = anyio.to_thread.current_default_thread_limiter()
+
+    return {
+        "thread_pool": {
+            "total_tokens": limiter.total_tokens,
+            "borrowed_tokens": limiter.borrowed_tokens,
+            "available_tokens": limiter.available_tokens,
+        }
+    }
+
+
+@app.get(
+    "/_diagnostics/db-pool",
+    include_in_schema=False,
+)
+async def database_pool_diagnostics(request: Request):
+    """Expose local development database pool metrics only."""
+
+    if not _allow_local_diagnostics(request):
+        raise HTTPException(
+            status_code=404,
+            detail="Not Found",
+        )
+
+    return {
+        "database_pool": get_database_pool_status(),
+    }
+
+
+@app.get(
+    "/_diagnostics/db-identity",
+    include_in_schema=False,
+)
+async def database_identity_diagnostics(request: Request):
+    """Expose local development database identity only."""
+
+    if not _allow_local_diagnostics(request):
+        raise HTTPException(
+            status_code=404,
+            detail="Not Found",
+        )
+
+    return {
+        "database_identity": get_database_identity(),
+    }
+
+
+
+
+@app.get(
+    "/_diagnostics/db-checkout-timing",
+    include_in_schema=False,
+)
+async def database_checkout_timing_diagnostics(request: Request):
+    """Expose local development pool acquisition timing only."""
+
+    if not _allow_local_diagnostics(request):
+        raise HTTPException(
+            status_code=404,
+            detail="Not Found",
+        )
+
+    return {
+        "database_checkout_timing": get_database_checkout_timing(),
+    }
+
+
+@app.post(
+    "/_diagnostics/db-checkout-timing/reset",
+    include_in_schema=False,
+)
+async def reset_database_checkout_timing_diagnostics(request: Request):
+    """Reset local development pool acquisition timing only."""
+
+    if not _allow_local_diagnostics(request):
+        raise HTTPException(
+            status_code=404,
+            detail="Not Found",
+        )
+
+    reset_database_checkout_timing()
+
+    return {
+        "status": "reset",
     }
 
 

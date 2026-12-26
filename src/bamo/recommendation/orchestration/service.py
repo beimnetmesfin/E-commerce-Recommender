@@ -1,3 +1,4 @@
+
 from typing import Sequence
 
 from bamo.recommendation.business_rules.context import RecommendationContext
@@ -23,6 +24,7 @@ from bamo.recommendation.orchestration.schemas import (
     RecommendationOrchestrationResult,
 )
 from bamo.recommendation.ranking import RankingService
+from bamo.recommendation.ranking.schemas import RankedCandidate
 
 
 class RecommendationOrchestrator:
@@ -49,8 +51,8 @@ class RecommendationOrchestrator:
         """
         Produce final recommendations from metadata-aware candidates.
 
-        The existing business rules and strategy-specific rankers remain
-        responsible for their own behavior. This service coordinates them.
+        Business rules determine candidate eligibility. Ranking output is
+        validated against those approved candidates before fusion.
         """
 
         if not isinstance(context, RecommendationContext):
@@ -90,9 +92,33 @@ class RecommendationOrchestrator:
                 "Orchestration requires metadata-aware eligible candidates."
             )
 
+        # Only candidates approved by business rules may proceed to ranking.
+        approved_candidate_ids = {
+            id(candidate)
+            for candidate in eligible_candidates
+        }
+
         ranked_by_strategy = self.ranking_service.rank_by_strategy(
             eligible_candidates
         )
+
+        # Validate the ranking service boundary before fusion.
+        for strategy, ranked_candidates in ranked_by_strategy.items():
+            for ranked in ranked_candidates:
+                if not isinstance(ranked, RankedCandidate):
+                    raise ValueError(
+                        "Ranking service must return RankedCandidate objects."
+                    )
+
+                if id(ranked.candidate) not in approved_candidate_ids:
+                    raise ValueError(
+                        "Ranking service returned an unapproved candidate."
+                    )
+
+                if ranked.candidate.strategy != strategy:
+                    raise ValueError(
+                        "Ranked candidate strategy does not match its group."
+                    )
 
         fused_candidates = fuse_ranked_candidates(
             ranked_by_strategy=ranked_by_strategy,

@@ -1,5 +1,4 @@
-
-from dataclasses import dataclass
+﻿from dataclasses import dataclass
 from uuid import UUID
 
 import numpy as np
@@ -27,7 +26,8 @@ class UserProfileBuilder:
     Build customer preference vectors from real interaction history.
 
     The strongest interactions are used to calculate the profile vector.
-    All interacted product IDs are retained for recommendation exclusion.
+    All tenant-owned interacted product IDs are retained for recommendation
+    exclusion, independently of the profile calculation history limit.
     """
 
     def __init__(
@@ -77,13 +77,22 @@ class UserProfileBuilder:
         if db.scalar(customer_statement) is None:
             return None
 
-        # Keep every product the customer has interacted with.
+        # Keep every tenant-owned product the customer has interacted with.
         # This list is independent of the profile calculation limit.
+        # Join Product to protect this query even if malformed event data
+        # exists outside the database's composite foreign-key guarantees.
         interacted_ids_statement = (
             select(Event.product_id)
+            .select_from(Event)
+            .join(
+                Product,
+                (Product.id == Event.product_id)
+                & (Product.tenant_id == Event.tenant_id),
+            )
             .where(
                 Event.tenant_id == tenant_id,
                 Event.customer_id == customer_id,
+                Product.tenant_id == tenant_id,
             )
             .distinct()
         )
@@ -156,8 +165,24 @@ class UserProfileBuilder:
             for product in products
         ]
 
+        cached_encoder = getattr(
+            self.embedding_service,
+            "encode_cached_product_texts",
+            None,
+        )
+
+        if callable(cached_encoder):
+            encoded = cached_encoder(
+                product_texts,
+                tenant_id=str(tenant_id),
+            )
+        else:
+            # Retain compatibility with lightweight test doubles and
+            # embedding implementations without product-cache support.
+            encoded = self.embedding_service.encode(product_texts)
+
         product_embeddings = np.asarray(
-            self.embedding_service.encode(product_texts),
+            encoded,
             dtype=np.float32,
         )
 

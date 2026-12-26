@@ -889,3 +889,72 @@ def test_validation_response_does_not_echo_submitted_input(
     assert "at most 150 characters" in error["msg"]
     assert "input" not in error
     assert error["ctx"]["max_length"] == 150
+
+# --------------------------------------------------
+# TENANT PRODUCT QUOTA API TESTS
+# --------------------------------------------------
+
+def test_create_product_returns_409_when_tenant_quota_is_reached(
+    client,
+    db_session,
+    two_tenants_api_keys,
+):
+    tenant_a, raw_key_a, _, _ = two_tenants_api_keys
+    tenant_a.max_products = 1
+    db_session.commit()
+
+    first_response = client.post(
+        "/api/v1/products/",
+        headers={"X-API-Key": raw_key_a},
+        json=product_payload("QUOTA-001"),
+    )
+
+    second_response = client.post(
+        "/api/v1/products/",
+        headers={"X-API-Key": raw_key_a},
+        json=product_payload("QUOTA-002"),
+    )
+
+    assert first_response.status_code == 201
+    assert second_response.status_code == 409
+    assert "quota" in second_response.json()["detail"].lower()
+
+
+def test_product_quota_api_is_tenant_scoped(
+    client,
+    db_session,
+    two_tenants_api_keys,
+):
+    tenant_a, raw_key_a, tenant_b, raw_key_b = two_tenants_api_keys
+    tenant_a.max_products = 1
+    tenant_b.max_products = 2
+    db_session.commit()
+
+    response_a1 = client.post(
+        "/api/v1/products/",
+        headers={"X-API-Key": raw_key_a},
+        json=product_payload("A-001"),
+    )
+
+    response_a2 = client.post(
+        "/api/v1/products/",
+        headers={"X-API-Key": raw_key_a},
+        json=product_payload("A-002"),
+    )
+
+    response_b1 = client.post(
+        "/api/v1/products/",
+        headers={"X-API-Key": raw_key_b},
+        json=product_payload("B-001"),
+    )
+
+    response_b2 = client.post(
+        "/api/v1/products/",
+        headers={"X-API-Key": raw_key_b},
+        json=product_payload("B-002"),
+    )
+
+    assert response_a1.status_code == 201
+    assert response_a2.status_code == 409
+    assert response_b1.status_code == 201
+    assert response_b2.status_code == 201

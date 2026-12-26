@@ -94,8 +94,9 @@ def test_future_api_key_expiration_works_with_postgres_timezone(
         api_key, raw_key = create_api_key(
             tenant_id=test_tenant_id,
             name="Future Expiration Test",
-            expires_at=expires_at,
         )
+        # Simulate an expired key already stored in the database.
+        api_key.expires_at = expires_at
 
         db.add(api_key)
         db.commit()
@@ -147,8 +148,10 @@ def test_expired_api_key_is_rejected_with_postgres_timezone(
         api_key, raw_key = create_api_key(
             tenant_id=test_tenant_id,
             name="Expired Key Test",
-            expires_at=expires_at,
         )
+
+        # Simulate an expired key that already exists in the database.
+        api_key.expires_at = expires_at
 
         db.add(api_key)
         db.commit()

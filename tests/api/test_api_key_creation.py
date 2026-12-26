@@ -269,3 +269,69 @@ def test_api_key_creation_uses_authenticated_tenant(
     assert created_key is not None
     assert created_key.tenant_id == tenant_a.id
     assert created_key.tenant_id != tenant_b.id
+
+def test_create_api_key_without_expiration_is_allowed(
+    authenticated_tenant,
+):
+    tenant, _ = authenticated_tenant
+
+    api_key, raw_key = create_api_key(
+        tenant_id=tenant.id,
+        name="Permanent Key",
+    )
+
+    assert api_key.expires_at is None
+    assert raw_key.startswith("bamo_live_")
+
+
+def test_create_api_key_with_future_expiration_is_allowed(
+    authenticated_tenant,
+):
+    tenant, _ = authenticated_tenant
+
+    expires_at = datetime.now(timezone.utc) + timedelta(days=30)
+
+    api_key, raw_key = create_api_key(
+        tenant_id=tenant.id,
+        name="Future Key",
+        expires_at=expires_at,
+    )
+
+    assert api_key.expires_at == expires_at
+    assert raw_key.startswith("bamo_live_")
+
+
+def test_create_api_key_rejects_timezone_naive_expiration(
+    authenticated_tenant,
+):
+    tenant, _ = authenticated_tenant
+
+    expires_at = datetime.now() + timedelta(days=30)
+
+    with pytest.raises(
+        ValueError,
+        match="Expiration date must include a timezone",
+    ):
+        create_api_key(
+            tenant_id=tenant.id,
+            name="Naive Key",
+            expires_at=expires_at,
+        )
+
+
+def test_create_api_key_rejects_past_expiration(
+    authenticated_tenant,
+):
+    tenant, _ = authenticated_tenant
+
+    expires_at = datetime.now(timezone.utc) - timedelta(days=1)
+
+    with pytest.raises(
+        ValueError,
+        match="Expiration date must be in the future",
+    ):
+        create_api_key(
+            tenant_id=tenant.id,
+            name="Expired Key",
+            expires_at=expires_at,
+        )

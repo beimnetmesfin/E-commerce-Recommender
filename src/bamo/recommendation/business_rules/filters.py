@@ -1,11 +1,11 @@
-
-from dataclasses import dataclass
+﻿from dataclasses import dataclass
 from typing import Generic, Sequence, TypeVar
 
 from bamo.database.models.product import Product
 from bamo.recommendation.business_rules.context import RecommendationContext
 from bamo.recommendation.business_rules.eligibility import (
-    evaluate_product_eligibility,
+    _evaluate_product_eligibility,
+    _normalize_policy_categories,
 )
 from bamo.recommendation.business_rules.policies import RecommendationPolicy
 from bamo.recommendation.business_rules.validators import (
@@ -67,6 +67,11 @@ def filter_candidates(
     """
     validate_recommendation_policy(policy)
 
+    # Normalize policy categories once for this entire filtering operation.
+    included_categories, excluded_categories = (
+        _normalize_policy_categories(policy)
+    )
+
     eligible: list[tuple[Product, ScoreT] | RecommendationCandidate] = []
     excluded: list[ExcludedCandidate[ScoreT]] = []
 
@@ -79,10 +84,12 @@ def filter_candidates(
             product, score = candidate_input
             metadata_candidate = None
 
-        result = evaluate_product_eligibility(
+        result = _evaluate_product_eligibility(
             product=product,
             context=context,
             policy=policy,
+            included_categories=included_categories,
+            excluded_categories=excluded_categories,
         )
 
         if result.eligible:

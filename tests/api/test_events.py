@@ -142,6 +142,7 @@ def event_payload(product_id, customer_id=None, event_type="view"):
 # CREATE EVENT
 # --------------------------------------------------
 
+
 def test_create_event_returns_201(
     client,
     two_tenants_api_keys,
@@ -333,6 +334,7 @@ def test_tenant_cannot_create_event_for_another_tenants_customer(
 # LIST EVENTS
 # --------------------------------------------------
 
+
 def test_list_events_returns_tenant_events(
     client,
     two_tenants_api_keys,
@@ -459,6 +461,78 @@ def test_list_events_supports_product_filter(
     assert response.json()["items"][0]["product_id"] == product_a["id"]
 
 
+def test_list_events_with_foreign_tenant_product_filter_returns_empty(
+    client,
+    two_tenants_api_keys,
+):
+    _, raw_key_a, _, raw_key_b = two_tenants_api_keys
+
+    product_a = create_product(client, raw_key_a, "FILTER-A")
+    product_b = create_product(client, raw_key_b, "FILTER-B")
+
+    event_a = client.post(
+        "/api/v1/events/",
+        headers={"X-API-Key": raw_key_a},
+        json=event_payload(product_id=product_a["id"]),
+    )
+
+    event_b = client.post(
+        "/api/v1/events/",
+        headers={"X-API-Key": raw_key_b},
+        json=event_payload(product_id=product_b["id"]),
+    )
+
+    assert event_a.status_code == 201
+    assert event_b.status_code == 201
+
+    response = client.get(
+        f"/api/v1/events/?product_id={product_b['id']}",
+        headers={"X-API-Key": raw_key_a},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["items"] == []
+    assert response.json()["total"] == 0
+
+
+def test_list_events_with_foreign_tenant_customer_filter_returns_empty(
+    client,
+    two_tenants_api_keys,
+):
+    _, raw_key_a, _, raw_key_b = two_tenants_api_keys
+
+    product_a = create_product(client, raw_key_a, "CUSTOMER-FILTER-A")
+    product_b = create_product(client, raw_key_b, "CUSTOMER-FILTER-B")
+    customer_b = create_customer(client, raw_key_b, "FOREIGN-CUSTOMER")
+
+    event_a = client.post(
+        "/api/v1/events/",
+        headers={"X-API-Key": raw_key_a},
+        json=event_payload(product_id=product_a["id"]),
+    )
+
+    event_b = client.post(
+        "/api/v1/events/",
+        headers={"X-API-Key": raw_key_b},
+        json=event_payload(
+            product_id=product_b["id"],
+            customer_id=customer_b["id"],
+        ),
+    )
+
+    assert event_a.status_code == 201
+    assert event_b.status_code == 201
+
+    response = client.get(
+        f"/api/v1/events/?customer_id={customer_b['id']}",
+        headers={"X-API-Key": raw_key_a},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["items"] == []
+    assert response.json()["total"] == 0
+
+
 def test_list_events_rejects_invalid_limit(
     client,
     two_tenants_api_keys,
@@ -476,6 +550,7 @@ def test_list_events_rejects_invalid_limit(
 # --------------------------------------------------
 # GET EVENT
 # --------------------------------------------------
+
 
 def test_get_event_returns_200(
     client,
@@ -546,6 +621,7 @@ def test_tenant_cannot_get_another_tenants_event(
 # AUTHENTICATION
 # --------------------------------------------------
 
+
 def test_create_event_without_api_key_returns_401(client):
     response = client.post(
         "/api/v1/events/",
@@ -569,6 +645,11 @@ def test_list_events_without_api_key_returns_401(client):
     response = client.get("/api/v1/events/")
 
     assert response.status_code == 401
+
+
+# --------------------------------------------------
+# CACHE GENERATION
+# --------------------------------------------------
 
 
 def test_event_creation_increments_only_owning_tenant_generation(
@@ -606,6 +687,11 @@ def test_event_creation_increments_only_owning_tenant_generation(
         tenant_b.recommendation_cache_generation
         == other_generation_before
     )
+
+
+# --------------------------------------------------
+# INPUT VALIDATION
+# --------------------------------------------------
 
 
 def test_create_event_rejects_timezone_naive_occurred_at(
@@ -729,8 +815,6 @@ def test_create_event_accepts_valid_nested_metadata(
     assert response.json()["event_metadata"]["interaction"]["page"] == (
         "product_detail"
     )
-
-
 
 
 def test_event_schema_rejects_non_finite_metadata_numbers():

@@ -138,3 +138,32 @@ def test_invalid_index_generation_cleanup_interval_raises(
 
     with pytest.raises(ValueError):
         get_settings()
+
+
+def test_tenant_lock_timeout_defaults_to_5_seconds(monkeypatch):
+    monkeypatch.delenv(
+        "BAMO_INDEX_TENANT_LOCK_TIMEOUT_SECONDS",
+        raising=False,
+    )
+
+    assert get_settings().index_tenant_lock_timeout_seconds == 5
+
+
+def test_tenant_lock_timeout_reads_environment(monkeypatch):
+    monkeypatch.setenv(
+        "BAMO_INDEX_TENANT_LOCK_TIMEOUT_SECONDS",
+        "8",
+    )
+
+    assert get_settings().index_tenant_lock_timeout_seconds == 8
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "invalid"])
+def test_invalid_tenant_lock_timeout_raises(monkeypatch, value):
+    monkeypatch.setenv(
+        "BAMO_INDEX_TENANT_LOCK_TIMEOUT_SECONDS",
+        value,
+    )
+
+    with pytest.raises(ValueError):
+        get_settings()

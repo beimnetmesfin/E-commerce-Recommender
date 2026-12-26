@@ -1,10 +1,10 @@
-
-import os
+﻿import os
 from logging.config import fileConfig
 
 from alembic import context
 from dotenv import load_dotenv
 from sqlalchemy import engine_from_config, pool
+from sqlalchemy.engine import make_url
 
 from bamo.database.base import Base
 from bamo.database.models import Tenant, APIKey
@@ -32,9 +32,20 @@ if not migration_database_url:
         "dedicated migration database connection."
     )
 
+
+# Use Psycopg 3 when the URL does not specify a PostgreSQL driver.
+parsed_migration_url = make_url(migration_database_url)
+
+if parsed_migration_url.drivername in ("postgresql", "postgres"):
+    parsed_migration_url = parsed_migration_url.set(
+        drivername="postgresql+psycopg"
+    )
+
 config.set_main_option(
     "sqlalchemy.url",
-    migration_database_url.replace("%", "%%"),
+    parsed_migration_url.render_as_string(
+        hide_password=False
+    ).replace("%", "%%"),
 )
 
 

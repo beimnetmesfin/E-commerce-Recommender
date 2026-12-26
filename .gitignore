@@ -42,3 +42,9 @@ dist/
 
 # Coverage output
 .coverage
+
+# Generated benchmark index storage
+benchmarks/tenant_index_storage/
+# Generated benchmark outputs and local benchmark datasets
+benchmarks/results/
+benchmarks/data/

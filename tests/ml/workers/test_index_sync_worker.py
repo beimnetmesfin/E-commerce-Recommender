@@ -698,3 +698,111 @@ def test_embedding_exception_details_are_not_persisted_or_logged(
     assert "Traceback" not in caplog.text
     assert "RuntimeError" in caplog.text
     assert str(job.id) in caplog.text
+
+def test_mismatched_job_cannot_access_or_modify_another_tenant_index(
+    db_session,
+    tenant,
+    product,
+    worker,
+    index_manager,
+    embedding_service,
+):
+    """A job with another tenant's product ID must not cross tenant boundaries."""
+
+    other_tenant = Tenant(
+        name="Other Company",
+        slug="other-company",
+    )
+
+    db_session.add(other_tenant)
+    db_session.flush()
+
+    other_product = Product(
+        tenant_id=other_tenant.id,
+        external_id="OTHER-SKU-001",
+        title="Other Tenant Product",
+        description="Private product belonging to another tenant",
+        category="Electronics",
+        price=Decimal("250.00"),
+        currency="ETB",
+        stock=5,
+        is_active=True,
+    )
+
+    db_session.add(other_product)
+    db_session.commit()
+
+    tenant_embedding = np.asarray(
+        [[0.0, 1.0, 0.0, 0.0]],
+        dtype=np.float32,
+    )
+
+    other_tenant_embedding = np.asarray(
+        [[0.0, 0.0, 1.0, 0.0]],
+        dtype=np.float32,
+    )
+
+    index_manager.upsert_products(
+        tenant.id,
+        [product.id],
+        tenant_embedding,
+    )
+    index_manager.save_tenant(tenant.id)
+
+    index_manager.upsert_products(
+        other_tenant.id,
+        [other_product.id],
+        other_tenant_embedding,
+    )
+    index_manager.save_tenant(other_tenant.id)
+
+    # Deliberately create an invalid cross-tenant job.
+    job = create_sync_job(
+        db_session,
+        tenant.id,
+        other_product.id,
+    )
+
+    assert worker.process_next_job(db_session) is True
+
+    saved_job = get_job(db_session, job.id)
+
+    assert saved_job.status == "completed"
+    assert saved_job.claim_token is None
+
+    # The worker must not encode the other tenant's product.
+    assert embedding_service.encoded_texts == []
+
+    # Tenant A's own product must remain in Tenant A's index.
+    tenant_results = index_manager.search(
+        tenant.id,
+        tenant_embedding,
+        k=1,
+    )
+
+    assert tenant_results[0][0][0] == product.id
+
+    # Tenant B's product must remain in Tenant B's index.
+    other_tenant_results = index_manager.search(
+        other_tenant.id,
+        other_tenant_embedding,
+        k=1,
+    )
+
+    assert other_tenant_results[0][0][0] == other_product.id
+
+    # Verify Tenant B's published snapshot independently.
+    verification_manager = IndexManager(
+        dimension=4,
+        storage_dir=index_manager.storage_dir,
+    )
+
+    verification_manager.load_tenant(other_tenant.id)
+
+    persisted_results = verification_manager.search(
+        other_tenant.id,
+        other_tenant_embedding,
+        k=1,
+    )
+
+    assert persisted_results[0][0][0] == other_product.id

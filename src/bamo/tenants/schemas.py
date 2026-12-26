@@ -1,5 +1,5 @@
 
-from datetime import datetime
+from datetime import datetime, timezone
 from uuid import UUID
 
 from pydantic import (
@@ -49,6 +49,29 @@ class TenantProvisionRequest(BaseModel):
     def normalize_slug(cls, value: str) -> str:
         if isinstance(value, str):
             return value.strip().lower()
+
+        return value
+
+    @field_validator("expires_at")
+    @classmethod
+    def validate_expires_at(
+        cls,
+        value: datetime | None,
+    ) -> datetime | None:
+        """Require an explicitly timezone-aware future expiration."""
+
+        if value is None:
+            return None
+
+        if value.utcoffset() is None:
+            raise ValueError(
+                "Expiration date must include a timezone."
+            )
+
+        if value <= datetime.now(timezone.utc):
+            raise ValueError(
+                "Expiration date must be in the future."
+            )
 
         return value
 

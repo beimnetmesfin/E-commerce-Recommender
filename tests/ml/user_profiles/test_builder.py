@@ -523,3 +523,56 @@ def test_rejects_invalid_customer_id(
             tenant_a.id,
             "not-a-uuid",
         )
+
+def test_ignores_event_for_product_owned_by_another_tenant(
+    db_session,
+    tenants,
+    customer,
+    builder,
+    embedding_service,
+):
+    tenant_a, tenant_b = tenants
+
+    product_a = create_product(
+        db_session,
+        tenant_a.id,
+        title="Product A",
+    )
+
+    foreign_product = create_product(
+        db_session,
+        tenant_b.id,
+        title="Product B",
+    )
+
+    create_event(
+        db_session,
+        tenant_a.id,
+        customer.id,
+        product_a.id,
+        "purchase",
+    )
+
+    # Simulate malformed event data with a tenant-A event pointing to
+    # a tenant-B product. SQLite may permit this if FK enforcement is off.
+    create_event(
+        db_session,
+        tenant_a.id,
+        customer.id,
+        foreign_product.id,
+        "purchase",
+    )
+
+    profile = builder.build(
+        db_session,
+        tenant_a.id,
+        customer.id,
+    )
+
+    assert profile is not None
+    assert profile.interacted_product_ids == (product_a.id,)
+
+    # Only Product A should have been embedded into Tenant A's profile.
+    assert len(embedding_service.encoded_texts) == 1
+    assert "Product A" in embedding_service.encoded_texts[0]
+    assert "Product B" not in embedding_service.encoded_texts[0]

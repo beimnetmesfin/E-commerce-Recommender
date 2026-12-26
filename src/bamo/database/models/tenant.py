@@ -1,10 +1,12 @@
-from datetime import datetime
+﻿from datetime import datetime
 from uuid import UUID, uuid4
 
 from sqlalchemy import (
     BigInteger,
     Boolean,
+    CheckConstraint,
     DateTime,
+    Integer,
     String,
     UniqueConstraint,
     func,
@@ -19,6 +21,10 @@ class Tenant(Base):
 
     __table_args__ = (
         UniqueConstraint("slug"),
+        CheckConstraint(
+            "max_products > 0",
+            name="max_products_positive",
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(
@@ -40,6 +46,13 @@ class Tenant(Base):
         Boolean,
         default=True,
         server_default="true",
+        nullable=False,
+    )
+
+    max_products: Mapped[int] = mapped_column(
+        Integer,
+        default=100000,
+        server_default="100000",
         nullable=False,
     )
 

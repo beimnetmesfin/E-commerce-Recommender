@@ -7,6 +7,7 @@ from uuid import uuid4
 import pytest
 
 from sqlalchemy import create_engine, delete, text, update
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import sessionmaker
 
 from bamo.database.models import IndexSyncJob, Tenant
@@ -299,6 +300,64 @@ def test_different_tenants_do_not_block_each_other(postgres_sessions):
     assert not worker_errors, (
         f"Second worker encountered an error: {worker_errors}"
     )
+
+
+def test_advisory_lock_wait_respects_configured_timeout(
+    postgres_sessions,
+    monkeypatch,
+):
+    """
+    Verify that a blocked advisory-lock request fails after the
+    configured PostgreSQL lock timeout instead of waiting forever.
+
+    This test must run only against bamo_test.
+    """
+
+    monkeypatch.setenv(
+        "BAMO_INDEX_TENANT_LOCK_TIMEOUT_SECONDS",
+        "1",
+    )
+
+    worker = IndexSyncWorker.__new__(IndexSyncWorker)
+    tenant_id = uuid4()
+
+    first_session = postgres_sessions()
+    second_session = postgres_sessions()
+
+    try:
+        # Session A acquires and holds the tenant advisory lock.
+        worker._acquire_tenant_lock(
+            first_session,
+            tenant_id,
+        )
+
+        # Session B must fail to acquire the same lock after 1 second.
+        with pytest.raises(DBAPIError) as exc_info:
+            worker._acquire_tenant_lock(
+                second_session,
+                tenant_id,
+            )
+
+        # PostgreSQL SQLSTATE 55P03 means lock_not_available.
+        assert getattr(
+            exc_info.value.orig,
+            "sqlstate",
+            None,
+        ) == "55P03"
+
+        # PostgreSQL aborts B's transaction after the lock timeout.
+        # Rollback restores the session and releases transaction state.
+        second_session.rollback()
+
+        # Session A can release the lock normally.
+        first_session.commit()
+
+    finally:
+        second_session.rollback()
+        first_session.rollback()
+
+        second_session.close()
+        first_session.close()
 
 
 def test_stale_worker_cannot_complete_reclaimed_job(

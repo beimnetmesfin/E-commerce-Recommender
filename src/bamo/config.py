@@ -7,10 +7,25 @@ import re
 from dataclasses import dataclass
 from urllib.parse import parse_qsl, urlsplit
 
-from dotenv import load_dotenv
+from dotenv import load_dotenv, dotenv_values
 
 
-load_dotenv()
+def _load_dotenv_for_nonproduction() -> None:
+    """Load local .env settings only for development and test."""
+
+    configured_app_env = os.getenv("APP_ENV")
+
+    if configured_app_env is None:
+        dotenv_app_env = dotenv_values().get("APP_ENV")
+        configured_app_env = dotenv_app_env or "development"
+
+    app_env = configured_app_env.strip().lower()
+
+    if app_env in {"development", "test"}:
+        load_dotenv()
+
+
+_load_dotenv_for_nonproduction()
 
 
 ALLOWED_APP_ENVIRONMENTS = {
@@ -18,6 +33,7 @@ ALLOWED_APP_ENVIRONMENTS = {
     "test",
     "production",
 }
+
 
 _HOST_LABEL_PATTERN = re.compile(
     r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
@@ -292,6 +308,7 @@ class Settings:
     rate_limit_window_seconds: int
 
     index_generation_cleanup_interval_seconds: int
+    index_tenant_lock_timeout_seconds: int
 
 
 def get_settings() -> Settings:
@@ -386,5 +403,9 @@ def get_settings() -> Settings:
         index_generation_cleanup_interval_seconds=_read_positive_int(
             "BAMO_INDEX_CLEANUP_INTERVAL_SECONDS",
             86400,
+        ),
+        index_tenant_lock_timeout_seconds=_read_positive_int(
+            "BAMO_INDEX_TENANT_LOCK_TIMEOUT_SECONDS",
+            5,
         ),
     )
